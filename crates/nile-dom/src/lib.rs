@@ -51,6 +51,22 @@ pub const STATE_NAMES: &[&str] =
 /// The document version an index of (previous, next) element siblings was built for, and the index.
 type SiblingIndex = (u64, Vec<(u32, u32)>);
 
+/// What a mutation changed, for restyling only the part of the page it can reach.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mutation {
+    /// An attribute or state flag of this element changed.
+    Attr(NodeId),
+    /// `child` was inserted under, or taken out of, `parent`.
+    Children { parent: NodeId, child: NodeId },
+    /// The data of this text node changed.
+    Text(NodeId),
+    /// A node was created (detached): nothing to restyle until it is inserted.
+    Created,
+}
+
+/// Mutations kept for the next restyle; past this the log gives up and the restyle is a full one.
+const MUTATION_LOG_LIMIT: usize = 4096;
+
 #[derive(Debug, Default)]
 pub struct Document {
     pub nodes: Vec<Node>,
@@ -62,6 +78,10 @@ pub struct Document {
     states: std::collections::HashMap<NodeId, u32>,
     /// Previous/next element sibling of every node, for the document `version` it was built at.
     siblings: std::cell::RefCell<Option<SiblingIndex>>,
+    /// Every mutation since the log was last taken (each one also bumps `version`).
+    log: Vec<Mutation>,
+    /// More than `MUTATION_LOG_LIMIT` mutations piled up: the log is incomplete.
+    log_overflow: bool,
 }
 
 mod include;
@@ -276,14 +296,38 @@ impl Document {
             *flags &= !(1 << bit);
         }
         if *flags != before {
-            self.version += 1;
+            self.bump(Mutation::Attr(id));
         }
     }
 
     // ---- mutation -------------------------------------------------------
 
-    fn push_node(&mut self, kind: NodeKind) -> NodeId {
+    /// Bump `version` and record what changed.
+    fn bump(&mut self, m: Mutation) {
         self.version += 1;
+        if self.log.len() >= MUTATION_LOG_LIMIT {
+            self.log_overflow = true;
+        } else {
+            self.log.push(m);
+        }
+    }
+
+    /// The mutations since the last call, or `None` when too many piled up to be tracked (then the caller must
+    /// assume anything changed). Either way the log starts empty again.
+    pub fn take_mutations(&mut self) -> Option<Vec<Mutation>> {
+        let overflow = std::mem::take(&mut self.log_overflow);
+        let log = std::mem::take(&mut self.log);
+        (!overflow).then_some(log)
+    }
+
+    /// Forget the mutations recorded so far (the caller restyles everything).
+    pub fn clear_mutations(&mut self) {
+        self.log.clear();
+        self.log_overflow = false;
+    }
+
+    fn push_node(&mut self, kind: NodeKind) -> NodeId {
+        self.bump(Mutation::Created);
         self.nodes.push(Node { parent: None, children: Vec::new(), kind });
         NodeId(self.nodes.len() - 1)
     }
@@ -301,7 +345,7 @@ impl Document {
     pub fn detach(&mut self, id: NodeId) {
         if let Some(p) = self.nodes[id.0].parent.take() {
             self.nodes[p.0].children.retain(|c| *c != id);
-            self.version += 1;
+            self.bump(Mutation::Children { parent: p, child: id });
         }
     }
 
@@ -339,7 +383,7 @@ impl Document {
             .unwrap_or(self.node(parent).children.len());
         self.nodes[parent.0].children.insert(at, child);
         self.nodes[child.0].parent = Some(parent);
-        self.version += 1;
+        self.bump(Mutation::Children { parent, child });
         Ok(())
     }
 
@@ -350,7 +394,7 @@ impl Document {
                 Some((_, v)) => *v = value.to_string(),
                 None => attrs.push((name, value.to_string())),
             }
-            self.version += 1;
+            self.bump(Mutation::Attr(id));
         }
     }
 
@@ -360,7 +404,7 @@ impl Document {
             let before = attrs.len();
             attrs.retain(|(k, _)| *k != name);
             if attrs.len() != before {
-                self.version += 1;
+                self.bump(Mutation::Attr(id));
             }
         }
     }
@@ -370,17 +414,31 @@ impl Document {
     pub fn set_text_content(&mut self, id: NodeId, text: &str) {
         if let NodeKind::Text(t) = &mut self.nodes[id.0].kind {
             *t = text.to_string();
-            self.version += 1;
+            self.bump(Mutation::Text(id));
             return;
+        }
+        // An element whose only child is a text node keeps that node and changes its data: a label or a grid cell
+        // set again and again would otherwise leave a detached text node behind each time (detached nodes stay in
+        // the arena for good, and every restyle pays for them).
+        if let [only] = self.nodes[id.0].children[..] {
+            if !text.is_empty() {
+                if let NodeKind::Text(t) = &mut self.nodes[only.0].kind {
+                    if t != text {
+                        *t = text.to_string();
+                        self.bump(Mutation::Text(only));
+                    }
+                    return;
+                }
+            }
         }
         for c in std::mem::take(&mut self.nodes[id.0].children) {
             self.nodes[c.0].parent = None;
+            self.bump(Mutation::Children { parent: id, child: c });
         }
         if !text.is_empty() {
             let t = self.create_text(text);
             let _ = self.append_child(id, t);
         }
-        self.version += 1;
     }
 
     /// DOM `innerHTML = ...`.

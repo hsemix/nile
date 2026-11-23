@@ -99,6 +99,78 @@ pub struct TextEngine {
     nbsp_ratio: std::collections::HashMap<(String, u32), f32>,
     /// `@font-face` fonts registered so far (family, weight bits, italic, source id), so each loads once.
     registered: std::collections::HashSet<(String, u32, bool, String)>,
+    /// Shaped paragraphs by content and style: shaping is most of what a layout costs, and a relayout after a
+    /// script changed one element shapes almost the same paragraphs again.
+    shapes: ShapeCache,
+}
+
+/// What `shape_spans` was asked for, kept to confirm a hash hit really is the same request.
+struct ShapeEntry {
+    text: String,
+    base: TextStyle,
+    spans: Vec<(Range<usize>, TextStyle)>,
+    boxes: Vec<InlineBoxSpec>,
+    scale: f32,
+    /// As shaped: lines not broken yet.
+    layout: TextLayout,
+}
+
+/// Past this many entries or bytes of text the cache starts over (a page that shows endless different
+/// text, such as a scrolled table, must not grow it for good).
+const SHAPE_CACHE_ENTRIES: usize = 4096;
+const SHAPE_CACHE_BYTES: usize = 4 << 20;
+
+#[derive(Default)]
+struct ShapeCache {
+    map: std::collections::HashMap<u64, Vec<ShapeEntry>>,
+    entries: usize,
+    bytes: usize,
+}
+
+impl ShapeCache {
+    fn clear(&mut self) {
+        self.map.clear();
+        self.entries = 0;
+        self.bytes = 0;
+    }
+}
+
+/// `NILE_SHAPE_CACHE=off` shapes every time (to compare renders with and without the cache).
+fn shape_cache_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("NILE_SHAPE_CACHE").is_ok_and(|v| v == "off"))
+}
+
+fn hash_style(s: &TextStyle, h: &mut impl std::hash::Hasher) {
+    use std::hash::Hash;
+    s.font_family.hash(h);
+    for v in [s.font_size, s.font_weight, s.line_height, s.shift, s.letter_spacing, s.word_spacing] {
+        v.to_bits().hash(h);
+    }
+    (s.color, s.deco, s.spacer, s.italic, s.underline, s.line_through).hash(h);
+    std::mem::discriminant(&s.word_break).hash(h);
+    std::mem::discriminant(&s.overflow_wrap).hash(h);
+    std::mem::discriminant(&s.align).hash(h);
+    std::mem::discriminant(&s.decoration.style).hash(h);
+    (s.decoration.color, s.decoration.thickness.map(f32::to_bits), s.decoration.offset.map(f32::to_bits)).hash(h);
+    s.font_variations.hash(h);
+    s.font_features.hash(h);
+}
+
+fn shape_key(text: &str, base: &TextStyle, spans: &[(Range<usize>, TextStyle)], boxes: &[InlineBoxSpec], scale: f32) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut h);
+    hash_style(base, &mut h);
+    for (r, st) in spans {
+        (r.start, r.end).hash(&mut h);
+        hash_style(st, &mut h);
+    }
+    for b in boxes {
+        (b.id, b.index, b.width.to_bits(), b.height.to_bits(), b.baseline.map(f32::to_bits)).hash(&mut h);
+    }
+    scale.to_bits().hash(&mut h);
+    h.finish()
 }
 
 impl TextEngine {
@@ -137,6 +209,8 @@ impl TextEngine {
         };
         let added = self.fonts.collection.register_fonts(blob, Some(info));
         self.registered.insert(key);
+        // A new font can change which one a family name or a fallback finds.
+        self.shapes.clear();
         !added.is_empty()
     }
 
@@ -188,6 +262,31 @@ impl TextEngine {
     /// Later spans win where they overlap. `boxes` are laid out in the flow
     /// (like `inline-block`); find them again via `PositionedLayoutItem::InlineBox`.
     pub fn shape_spans(
+        &mut self,
+        text: &str,
+        base: &TextStyle,
+        spans: &[(Range<usize>, TextStyle)],
+        boxes: &[InlineBoxSpec],
+        scale: f32,
+    ) -> TextLayout {
+        if !shape_cache_enabled() {
+            return self.shape_spans_uncached(text, base, spans, boxes, scale);
+        }
+        let key = shape_key(text, base, spans, boxes, scale);
+        if let Some(hit) = self.shapes.map.get(&key).and_then(|v| v.iter().find(|e| e.text == text && e.base == *base && e.spans == spans && e.boxes == boxes && e.scale == scale)) {
+            return hit.layout.clone();
+        }
+        let layout = self.shape_spans_uncached(text, base, spans, boxes, scale);
+        if self.shapes.entries >= SHAPE_CACHE_ENTRIES || self.shapes.bytes >= SHAPE_CACHE_BYTES {
+            self.shapes.clear();
+        }
+        self.shapes.entries += 1;
+        self.shapes.bytes += text.len() + 64;
+        self.shapes.map.entry(key).or_default().push(ShapeEntry { text: text.to_string(), base: base.clone(), spans: spans.to_vec(), boxes: boxes.to_vec(), scale, layout: layout.clone() });
+        layout
+    }
+
+    fn shape_spans_uncached(
         &mut self,
         text: &str,
         base: &TextStyle,
@@ -567,5 +666,58 @@ mod tests {
         assert_eq!(width_in(&mut engine, "'No Such Font', serif"), serif);
         assert_eq!(width_in(&mut engine, "\"No Such Font\", serif"), serif);
         assert_eq!(width_in(&mut engine, "NoSuchFont, serif"), serif);
+    }
+
+    fn plain_style() -> TextStyle {
+        TextStyle {
+            font_family: "sans-serif".into(),
+            font_size: 16.0,
+            font_weight: 400.0,
+            line_height: 1.2,
+            color: [0, 0, 0, 255],
+            deco: 0,
+            spacer: false,
+            shift: 0.0,
+            italic: false,
+            underline: false,
+            line_through: false,
+            letter_spacing: 0.0,
+            word_spacing: 0.0,
+            word_break: WordBreak::Normal,
+            overflow_wrap: OverflowWrap::Normal,
+            decoration: Decoration::default(),
+            align: Alignment::Start,
+            font_variations: String::new(),
+            font_features: String::new(),
+        }
+    }
+
+    #[test]
+    fn shaped_text_is_cached_but_never_confused() {
+        let mut engine = TextEngine::new();
+        let style = plain_style();
+        let mut first = engine.shape("Hello, cache", &style, 1.0);
+        break_lines(&mut first, None, Alignment::Start);
+        assert_eq!(engine.shapes.entries, 1);
+        // Breaking the caller's copy must not touch the cached one: a second request starts unbroken.
+        let mut again = engine.shape("Hello, cache", &style, 1.0);
+        assert_eq!(engine.shapes.entries, 1, "the same request is a hit");
+        break_lines(&mut again, None, Alignment::Start);
+        assert_eq!(first.full_width(), again.full_width());
+        let mut narrow = engine.shape("Hello, cache", &style, 1.0);
+        break_lines(&mut narrow, Some(first.full_width() / 2.0), Alignment::Start);
+        assert!(narrow.len() > 1, "a cached layout can be broken at another width");
+        // Anything that changes the result is a different entry.
+        let bigger = TextStyle { font_size: 32.0, ..style.clone() };
+        let mut big = engine.shape("Hello, cache", &bigger, 1.0);
+        break_lines(&mut big, None, Alignment::Start);
+        assert!(big.full_width() > first.full_width() * 1.5);
+        let mut other = engine.shape("Hello, caches", &style, 1.0);
+        break_lines(&mut other, None, Alignment::Start);
+        assert!(other.full_width() > first.full_width());
+        let mut scaled = engine.shape("Hello, cache", &style, 2.0);
+        break_lines(&mut scaled, None, Alignment::Start);
+        assert!(scaled.full_width() > first.full_width() * 1.5, "the scale is part of the key");
+        assert_eq!(engine.shapes.entries, 4);
     }
 }

@@ -228,6 +228,12 @@ impl<'a> ElementRef<'a> {
         ElementRef { doc, id, state }
     }
 
+    /// The element's `id`, `class` attribute and lower-case tag: what the rule index looks rules up by.
+    pub fn index_keys(&self) -> (Option<&'a str>, Option<&'a str>, String) {
+        let n = self.doc.node(self.id);
+        (n.attr("id"), n.attr("class"), n.tag().unwrap_or("").to_ascii_lowercase())
+    }
+
     fn with(&self, id: NodeId) -> Self {
         ElementRef { id, ..self.clone() }
     }

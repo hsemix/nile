@@ -6,7 +6,8 @@ use crate::gradient::{TransformFn, ColorStop, Extent, Gradient, GradientKind, Li
 use crate::{colors, Color};
 use std::cell::Cell;
 use cssparser::{Delimiter, ParseError, Parser, Token};
-use selectors::parser::{ParseRelative, SelectorList};
+use selectors::parser::{Component, ParseRelative, SelectorList};
+use std::collections::HashMap;
 
 type PResult<T> = Result<T, ParseError<()>>;
 
@@ -138,6 +139,79 @@ pub struct Stylesheet {
     pub layers: Vec<String>,
     /// The `@layer` blocks being parsed, innermost last.
     open_layers: Vec<String>,
+    /// Which rules can match an element with a given id, class or tag, built on first use (rules don't change
+    /// after parsing).
+    index: std::cell::OnceCell<RuleIndex>,
+    /// What the selectors mention (states, combinators, pseudo-elements), built on first use.
+    deps: std::cell::OnceCell<crate::SheetDeps>,
+}
+
+/// Rules bucketed by the id, class or tag their selectors end in, so an element only tries the rules that could
+/// match it instead of all of them (a rule whose selectors end in anything else is in `rest`, tried by every element).
+#[derive(Debug, Clone, Default)]
+pub struct RuleIndex {
+    ids: HashMap<String, Vec<u32>>,
+    classes: HashMap<String, Vec<u32>>,
+    tags: HashMap<String, Vec<u32>>,
+    rest: Vec<u32>,
+}
+
+impl RuleIndex {
+    fn build(rules: &[Rule]) -> RuleIndex {
+        let mut index = RuleIndex::default();
+        for (i, rule) in rules.iter().enumerate() {
+            let i = i as u32;
+            let mut in_rest = false;
+            for sel in rule.selectors.slice() {
+                // The most selective simple selector of the rightmost compound: an id, else a class, else a tag.
+                let (mut id, mut class, mut tag) = (None, None, None);
+                for c in sel.iter() {
+                    match c {
+                        Component::ID(v) => id = id.or(Some(&v.0)),
+                        Component::Class(v) => class = class.or(Some(&v.0)),
+                        Component::LocalName(n) => tag = tag.or(Some(&n.lower_name.0)),
+                        _ => {}
+                    }
+                }
+                let bucket = if let Some(v) = id {
+                    index.ids.entry(v.clone()).or_default()
+                } else if let Some(v) = class {
+                    index.classes.entry(v.clone()).or_default()
+                } else if let Some(v) = tag {
+                    index.tags.entry(v.to_ascii_lowercase()).or_default()
+                } else {
+                    if !in_rest {
+                        index.rest.push(i);
+                        in_rest = true;
+                    }
+                    continue;
+                };
+                if bucket.last() != Some(&i) {
+                    bucket.push(i);
+                }
+            }
+        }
+        index
+    }
+
+    /// The rules that may match an element with this `id`, `class` attribute and lower-case tag, in source order.
+    pub fn candidates(&self, id: Option<&str>, class: Option<&str>, tag: &str) -> Vec<u32> {
+        let mut out: Vec<u32> = self.rest.clone();
+        if let Some(v) = id.and_then(|id| self.ids.get(id)) {
+            out.extend_from_slice(v);
+        }
+        for word in class.into_iter().flat_map(str::split_whitespace) {
+            if let Some(v) = self.classes.get(word) {
+                out.extend_from_slice(v);
+            }
+        }
+        if let Some(v) = self.tags.get(tag) {
+            out.extend_from_slice(v);
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
 }
 
 impl Stylesheet {
@@ -176,6 +250,16 @@ pub struct FontFace {
 const DEFAULT_VIEWPORT: (f32, f32) = (800.0, 600.0);
 
 impl Stylesheet {
+    /// What this sheet's selectors depend on (built on first use).
+    pub(crate) fn deps(&self) -> &crate::SheetDeps {
+        self.deps.get_or_init(|| crate::SheetDeps::scan(self))
+    }
+
+    /// The rule index (built on first use).
+    pub fn index(&self) -> &RuleIndex {
+        self.index.get_or_init(|| RuleIndex::build(&self.rules))
+    }
+
     pub fn parse(css: &str) -> Stylesheet {
         Stylesheet::parse_with(css, DEFAULT_VIEWPORT)
     }

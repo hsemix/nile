@@ -1552,6 +1552,8 @@ pub struct StyleMap {
     /// Which pointer/focus states some rule's selector mentions. A change in a state nothing
     /// mentions can't change any style.
     pub state_deps: StateDeps,
+    /// What a DOM change can reach, for the incremental restyle.
+    pub dom_deps: DomDeps,
     pseudo: HashMap<(NodeId, PseudoElement), NodeId>,
     origins: HashMap<NodeId, NodeId>,
     contents: HashMap<NodeId, String>,
@@ -1586,20 +1588,59 @@ pub struct StateDeps {
     pub sibling: bool,
 }
 
+/// What a sheet's selectors depend on, found once per sheet (serialising every selector is not free).
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct SheetDeps {
+    state: StateDeps,
+    /// A selector has a sibling combinator (`+` or `~`): a change to an element can reach its later siblings.
+    sibling_combinator: bool,
+    /// A selector uses `:has()`: a change can reach the ancestors of the element.
+    has: bool,
+    /// A selector ends in a pseudo-element (`::before`, `::marker`, ...).
+    pseudo: bool,
+}
+
+impl SheetDeps {
+    pub(crate) fn scan(sheet: &Stylesheet) -> SheetDeps {
+        use cssparser::ToCss;
+        let mut d = SheetDeps::default();
+        for rule in &sheet.rules {
+            for sel in rule.selectors.slice() {
+                let css = sel.to_css_string();
+                d.state.hover |= css.contains(":hover");
+                d.state.active |= css.contains(":active");
+                d.state.focus |= css.contains(":focus") || css.contains(":owns-focus");
+                let combinator = css.contains(" + ") || css.contains(" ~ ");
+                d.state.sibling |= (css.contains(":hover") || css.contains(":active") || css.contains(":focus")) && combinator;
+                d.sibling_combinator |= combinator;
+                d.has |= css.contains(":has(");
+                d.pseudo |= sel.has_pseudo_element();
+            }
+        }
+        d
+    }
+}
+
+/// What a DOM change can reach, from the stylesheets' selectors (see [`StyleMap::recascade_dom`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DomDeps {
+    /// A sibling combinator exists: a change to an element can restyle its later siblings.
+    pub sibling: bool,
+    /// `:has()` exists: a change can restyle ancestors, so nothing short of a full restyle is safe.
+    pub has: bool,
+    /// An author sheet has a pseudo-element rule (generated boxes can appear anywhere).
+    pub author_pseudo: bool,
+}
+
 impl StateDeps {
     fn of<'a>(sheets: impl Iterator<Item = &'a Stylesheet>) -> StateDeps {
-        use cssparser::ToCss;
         let mut d = StateDeps::default();
         for sheet in sheets {
-            for rule in &sheet.rules {
-                for sel in rule.selectors.slice() {
-                    let css = sel.to_css_string();
-                    d.hover |= css.contains(":hover");
-                    d.active |= css.contains(":active");
-                    d.focus |= css.contains(":focus") || css.contains(":owns-focus");
-                    d.sibling |= (css.contains(":hover") || css.contains(":active") || css.contains(":focus")) && (css.contains(" + ") || css.contains(" ~ "));
-                }
-            }
+            let s = sheet.deps().state;
+            d.hover |= s.hover;
+            d.active |= s.active;
+            d.focus |= s.focus;
+            d.sibling |= s.sibling;
         }
         d
     }
@@ -1827,6 +1868,12 @@ impl StyleMap {
     /// possible: the document changed size or there are generated `::before`/`::after`/marker boxes
     /// (the caller does the full cascade then).
     pub fn recascade(&mut self, doc: &Document, state: &InteractionState, viewport: (f32, f32), roots: &[NodeId]) -> Option<Vec<(NodeId, ComputedStyle)>> {
+        self.recascade_with(doc, state, viewport, roots, false)
+    }
+
+    /// `recascade`, optionally looking for generated boxes too: if the cascade makes any (`has_pseudo`), the
+    /// result can't be trusted and everything is put back (`None`).
+    fn recascade_with(&mut self, doc: &Document, state: &InteractionState, viewport: (f32, f32), roots: &[NodeId], has_pseudo: bool) -> Option<Vec<(NodeId, ComputedStyle)>> {
         if self.styles.len() != doc.nodes.len() || !self.pseudo.is_empty() || !self.markers.is_empty() || !self.scrollbars.is_empty() {
             return None;
         }
@@ -1835,7 +1882,7 @@ impl StyleMap {
         let mut caches = SelectorCaches::default();
         let mut ctx = MatchingContext::new(MatchingMode::Normal, None, &mut caches, QuirksMode::NoQuirks, NeedsSelectorFlags::No, MatchingForInvalidation::No);
         let uses_viewport = Cell::new(self.uses_viewport);
-        let cx = CascadeInput { doc, state, ua_light: &ua_light, ua_dark: &ua_dark, author: &author, viewport, uses_viewport: &uses_viewport, has_pseudo: false };
+        let cx = CascadeInput { doc, state, ua_light: &ua_light, ua_dark: &ua_dark, author: &author, viewport, uses_viewport: &uses_viewport, has_pseudo };
         let mut before = Vec::new();
         let mut generated = Generated::default();
         for &root in roots {
@@ -1846,6 +1893,64 @@ impl StyleMap {
             };
             let dark = used_dark(inherited.color_scheme);
             cascade(&cx, &mut ctx, root, &inherited, dark, &mut self.styles, &mut generated);
+        }
+        if !generated.pseudo.is_empty() || !generated.markers.is_empty() || !generated.scrollbars.is_empty() {
+            // A generated box got an id past the document's nodes: undo it all.
+            self.styles.truncate(doc.nodes.len());
+            for (id, old) in before {
+                self.styles[id.0] = old;
+            }
+            return None;
+        }
+        Some(before)
+    }
+
+    /// Make room for nodes added to the document since the last cascade (they get the default style until a
+    /// cascade covers them).
+    pub fn grow_to(&mut self, nodes: usize) {
+        if self.styles.len() < nodes {
+            self.styles.resize(nodes, ComputedStyle::default());
+        }
+    }
+
+    /// Like [`recascade`](Self::recascade), for the DOM having changed: cascade again only the subtrees under
+    /// `roots`, in place (new nodes get styles too). `roots` must cover everything the change can reach
+    /// (the caller adds parents when a sibling combinator exists). Returns the styles the subtrees had before,
+    /// or `None` with nothing touched when a partial cascade can't be trusted: `:has()` rules exist, generated
+    /// boxes are in use or would appear, a root is `html`, `body` or outside `body` (page-wide settings such as
+    /// the colour scheme and the page scrollbar come from those), or a root is or becomes a Sciter `*`-sized
+    /// box (its parent's fill rules are only applied by a full cascade).
+    pub fn recascade_dom(&mut self, doc: &Document, state: &InteractionState, viewport: (f32, f32), roots: &[NodeId]) -> Option<Vec<(NodeId, ComputedStyle)>> {
+        if self.dom_deps.has || !self.pseudo.is_empty() || !self.markers.is_empty() || !self.scrollbars.is_empty() || doc.nodes.len() < self.styles.len() {
+            return None;
+        }
+        let body = doc.body()?;
+        let inside_body = |mut n: NodeId| {
+            while let Some(p) = doc.node(n).parent {
+                if p == body {
+                    return true;
+                }
+                n = p;
+            }
+            false
+        };
+        if !roots.iter().all(|r| inside_body(*r)) {
+            return None;
+        }
+        let star = |s: &ComputedStyle| s.star_h > 0.0 || s.star_w > 0.0;
+        if roots.iter().any(|r| self.styles.get(r.0).is_some_and(star)) {
+            return None;
+        }
+        self.grow_to(doc.nodes.len());
+        let before = self.recascade_with(doc, state, viewport, roots, self.dom_deps.author_pseudo)?;
+        if roots.iter().any(|r| star(&self.styles[r.0])) {
+            for (id, old) in before {
+                self.styles[id.0] = old;
+            }
+            return None;
+        }
+        if before.iter().any(|(id, _)| self.styles[id.0].prototype.is_some()) {
+            self.has_prototypes = true;
         }
         Some(before)
     }
@@ -1984,8 +2089,13 @@ fn compute_with_scheme(doc: &Document, state: &InteractionState, viewport: (f32,
     }
     let pages: Vec<(String, String)> = author.iter().flat_map(|s| s.pages.iter().cloned()).collect();
     let font_faces: Vec<FontFace> = author.iter().flat_map(|s| s.font_faces.iter().cloned()).collect();
-    let has_pseudo = author.iter().any(|s| s.rules.iter().any(|r| r.selectors.slice().iter().any(|sel| sel.has_pseudo_element())));
+    let has_pseudo = author.iter().any(|s| s.deps().pseudo);
     let state_deps = StateDeps::of(author.iter().map(|s| &**s).chain([&*ua_light, &*ua_dark]));
+    let dom_deps = DomDeps {
+        sibling: author.iter().map(|s| &**s).chain([&*ua_light, &*ua_dark]).any(|s| s.deps().sibling_combinator),
+        has: author.iter().map(|s| &**s).chain([&*ua_light, &*ua_dark]).any(|s| s.deps().has),
+        author_pseudo: has_pseudo,
+    };
     let cx = CascadeInput { doc, state, ua_light: &ua_light, ua_dark: &ua_dark, author: &author, viewport, uses_viewport: &uses_viewport, has_pseudo };
     let mut generated = Generated::default();
     cascade(&cx, &mut ctx, Document::ROOT, &root_style, used_dark(root_style.color_scheme), &mut styles, &mut generated);
@@ -1994,6 +2104,7 @@ fn compute_with_scheme(doc: &Document, state: &InteractionState, viewport: (f32,
         styles,
         uses_viewport: uses_viewport.get(),
         state_deps,
+        dom_deps,
         pseudo: generated.pseudo,
         origins: generated.origins,
         contents: generated.contents,
@@ -2082,8 +2193,11 @@ fn matching_decls<'a>(
     let ua = if dark { cx.ua_dark } else { cx.ua_light };
     // Unlayered rules beat layered ones; among layers the later one wins; then specificity and order.
     let rank = |r: &Rule| if r.layer == 0 { u32::MAX } else { r.layer };
+    let (el_id, el_class, el_tag) = el.index_keys();
     let mut matches = |sheet: &'a Stylesheet, n: usize, out: &mut Vec<(u32, u32, usize, usize, &'a Rule)>| {
-        for (i, rule) in sheet.rules.iter().enumerate() {
+        // Only the rules that could match this element, still in source order.
+        for i in sheet.index().candidates(el_id, el_class, &el_tag) {
+            let (i, rule) = (i as usize, &sheet.rules[i as usize]);
             let spec = rule
                 .selectors
                 .slice()

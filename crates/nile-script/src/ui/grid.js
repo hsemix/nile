@@ -601,26 +601,28 @@ export function defineGrid(tag) {
     _makeRow(vi) {
       const st = this._st;
       let el = st.pool.pop();
-      if (el) {
-        el.style.display = "";
-      } else {
+      if (!el) {
         el = document.createElement("div");
         el.setAttribute("role", "row");
-        el.style.height = this._rowH() + "px";
-        st.columns.forEach((col) => {
+        // The cells are kept on the row: asking the row for `children[c]` builds an array every time.
+        el._cells = st.columns.map((col) => {
           const cell = document.createElement("div");
           cell.className = "nile-grid-cell";
           cell.setAttribute("role", "gridcell");
           cell.style.textAlign = col.align;
           el.appendChild(cell);
+          return cell;
         });
       }
       const row = this._rowAt(vi);
       el._vi = vi;
       el.setAttribute("aria-rowindex", String(vi + 1));
-      el.style.top = vi * this._rowH() + "px";
+      // One write for the whole style (a recycled row also becomes visible again by it).
+      const h = this._rowH();
+      el.setAttribute("style", "height: " + h + "px; top: " + vi * h + "px");
+      const cells = el._cells;
       st.columns.forEach((col, c) => {
-        const cell = el.children[c];
+        const cell = cells[c];
         if (cell.firstChild && cell.firstChild.nodeType === 1) cell.textContent = "";
         this._fill(cell, col, row, vi);
       });
@@ -655,9 +657,10 @@ export function defineGrid(tag) {
     _markCell(el, vi) {
       const st = this._st;
       if (!this._cellMode()) return;
-      for (let c = 0; c < el.children.length; c++) {
-        if (vi === st.active && c === st.col) el.children[c].classList.add("nile-active-cell");
-        else el.children[c].classList.remove("nile-active-cell");
+      const cells = el._cells || Array.from(el.children);
+      for (let c = 0; c < cells.length; c++) {
+        if (vi === st.active && c === st.col) cells[c].classList.add("nile-active-cell");
+        else cells[c].classList.remove("nile-active-cell");
       }
     }
     _cellMode() {
@@ -701,7 +704,7 @@ export function defineGrid(tag) {
       }
       for (const [vi, el] of Array.from(st.els)) {
         if (vi !== keep && (force || vi < first || vi >= last)) {
-          el.style.display = "none";
+          el.setAttribute("style", "display: none");
           st.els.delete(vi);
           st.pool.push(el);
         }

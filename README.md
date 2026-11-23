@@ -90,6 +90,7 @@ cargo run -p nile-shell -- examples/scripting.html --png out.png --click 60,80 -
 
 | Run | What it is |
 |---|---|
+| `examples/gallery/index.html` | Searchable control gallery with live samples, source panels and favorites ([guide](examples/gallery/README.md)) |
 | `examples/workbench/index.html` | Nine interfaces: settings, dashboard, kanban, mail, code studio, inventory, calendar, media library, slides ([guide](examples/workbench/README.md)) |
 | `examples/pos/index.html` | Retail counter: search, categories, cart, discounts, held sales, checkout, receipts ([guide](examples/pos/README.md)) |
 | `examples/excel/index.html` | Spreadsheet with formulas, two worksheets, formatting and local saving ([guide](examples/excel/README.md)) |

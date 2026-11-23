@@ -305,6 +305,8 @@ pub struct View {
     pub doc: Rc<RefCell<Document>>,
     /// `doc.version` that `styles` were computed for.
     pub seen_version: u64,
+    /// How many times a document change was restyled incrementally (see `try_dom_restyle`), for tests.
+    pub dom_restyles: u32,
     /// What the styles are right now: `base` with transitions and animations applied.
     pub styles: StyleMap,
     /// The cascaded target styles, kept while the page animates.
@@ -447,6 +449,68 @@ fn traced<T>(label: &str, f: impl FnOnce() -> T) -> T {
     out
 }
 
+/// The subtrees that must be cascaded again after `log`'s mutations, or `None` when only a full restyle is safe
+/// (a style sheet or `:has()` may be involved). Changes to nodes that aren't in the document yet need nothing:
+/// inserting them logs a change to their parent.
+fn dom_roots(doc: &Document, log: &[nile_dom::Mutation], deps: nile_style::DomDeps) -> Option<Vec<NodeId>> {
+    use nile_dom::Mutation;
+    if deps.has {
+        return None;
+    }
+    let is_sheet = |n: NodeId| matches!(doc.node(n).tag(), Some("style" | "link"));
+    let mut targets: Vec<NodeId> = Vec::new();
+    for m in log {
+        match *m {
+            Mutation::Created => {}
+            Mutation::Attr(n) => {
+                if is_sheet(n) {
+                    return None;
+                }
+                if doc.is_attached(n) {
+                    targets.push(n);
+                }
+            }
+            Mutation::Text(t) => {
+                // The data of a text node can't change any style, but `:empty` looks at it: its parent.
+                if let Some(p) = doc.node(t).parent {
+                    if is_sheet(p) {
+                        return None;
+                    }
+                    if doc.is_attached(p) {
+                        targets.push(p);
+                    }
+                }
+            }
+            Mutation::Children { parent, child } => {
+                // A style sheet coming or going (or one anywhere in what moved) changes every style.
+                if is_sheet(parent) || is_sheet(child) || doc.descendants(child).into_iter().any(is_sheet) {
+                    return None;
+                }
+                if doc.is_attached(parent) {
+                    targets.push(parent);
+                }
+            }
+        }
+    }
+    // With a sibling combinator a change reaches the later siblings of the element, which the parent's subtree holds.
+    let mut roots: Vec<NodeId> = targets.into_iter().map(|n| if deps.sibling { doc.node(n).parent.unwrap_or(n) } else { n }).collect();
+    roots.sort_by_key(|n| n.0);
+    roots.dedup();
+    let set: std::collections::HashSet<NodeId> = roots.iter().copied().collect();
+    // A root inside another root is covered by it.
+    let covered = |r: NodeId| {
+        let mut cur = doc.node(r).parent;
+        while let Some(p) = cur {
+            if set.contains(&p) {
+                return true;
+            }
+            cur = doc.node(p).parent;
+        }
+        false
+    };
+    Some(roots.into_iter().filter(|r| !covered(*r)).collect())
+}
+
 impl View {
     /// Recompute styles (after an interaction change or a DOM mutation).
     // TODO: restyle only the affected elements and relayout only if a
@@ -457,6 +521,8 @@ impl View {
         let dom_changed = doc.version != self.seen_version;
         self.seen_version = doc.version;
         drop(doc);
+        // Everything is restyled, so the mutations recorded so far are accounted for.
+        self.doc.borrow_mut().clear_mutations();
         let old = self.adopt(fresh);
         self.reuse_layout_if_paint_only(&old, dom_changed);
     }
@@ -526,13 +592,27 @@ impl View {
             false
         };
         let roots: Vec<NodeId> = roots.iter().copied().filter(|r| !covered(*r)).collect();
+        self.finish_partial(&doc, &roots, false)
+    }
+
+    /// Cascade the subtrees under `roots` again (`dom`: because the document changed, not the interaction state)
+    /// and bring the layout and any running transitions up to date. False, with nothing changed, when a partial
+    /// cascade isn't possible.
+    fn finish_partial(&mut self, doc: &Document, roots: &[NodeId], dom: bool) -> bool {
+        let new = self.interaction;
         // While transitions or animations are set up, `base` has the targets and `styles` what shows now.
         let animating = self.base.is_some();
-        let result = traced("style (partial)", || match &mut self.base {
-            Some(base) => base.recascade(&doc, &new, self.viewport, &roots),
-            None => self.styles.recascade(&doc, &new, self.viewport, &roots),
+        let result = traced("style (partial)", || match (&mut self.base, dom) {
+            (Some(base), true) => base.recascade_dom(doc, &new, self.viewport, roots),
+            (Some(base), false) => base.recascade(doc, &new, self.viewport, roots),
+            (None, true) => self.styles.recascade_dom(doc, &new, self.viewport, roots),
+            (None, false) => self.styles.recascade(doc, &new, self.viewport, roots),
         });
         let Some(before) = result else { return false };
+        if dom {
+            // New nodes need a displayed style too.
+            self.styles.grow_to(doc.nodes.len());
+        }
         if animating {
             // The targets are recomputed; the displayed copies follow them, then transitions start for these.
             let ids: Vec<NodeId> = before.iter().map(|(id, _)| *id).collect();
@@ -543,7 +623,7 @@ impl View {
                 self.styles.styles[id.0] = base.styles[id.0].clone();
             }
             self.animator.update_nodes(base, &mut self.styles, now, &ids);
-            let keep = self.layout.is_some() && ids.iter().zip(&shown).all(|(id, o)| self.styles.get(*id).same_layout_with(o, true));
+            let keep = !dom && self.layout.is_some() && ids.iter().zip(&shown).all(|(id, o)| self.styles.get(*id).same_layout_with(o, true));
             match (&mut self.layout, keep) {
                 (Some((_, _, tree)), true) => tree.refresh_paint(&self.styles),
                 _ => self.layout = None,
@@ -560,11 +640,29 @@ impl View {
             }
             return false;
         }
-        let keep = self.layout.is_some() && before.iter().all(|(id, o)| self.styles.get(*id).same_layout_with(o, true));
+        // The layout tree is built from the document as well as the styles: a changed document means a new one.
+        let keep = !dom && self.layout.is_some() && before.iter().all(|(id, o)| self.styles.get(*id).same_layout_with(o, true));
         match (&mut self.layout, keep) {
             (Some((_, _, tree)), true) => tree.refresh_paint(&self.styles),
             _ => self.layout = None,
         }
+        true
+    }
+
+    /// Restyle after the document changed, cascading again only the subtrees the recorded mutations can reach
+    /// (a script moving a few rows of a grid shouldn't restyle the whole page). False when that isn't possible
+    /// and the caller must do a full [`restyle`](Self::restyle).
+    fn try_dom_restyle(&mut self) -> bool {
+        let doc_rc = self.doc.clone();
+        let log = doc_rc.borrow_mut().take_mutations();
+        let Some(log) = log else { return false };
+        let doc = doc_rc.borrow();
+        let Some(roots) = dom_roots(&doc, &log, self.styles.dom_deps) else { return false };
+        if !roots.is_empty() && !self.finish_partial(&doc, &roots, true) {
+            return false;
+        }
+        self.seen_version = doc.version;
+        self.dom_restyles += 1;
         true
     }
 
@@ -612,7 +710,9 @@ impl View {
     pub fn sync(&mut self) -> bool {
         let changed = self.doc.borrow().version != self.seen_version;
         if changed {
-            self.restyle();
+            if !self.try_dom_restyle() {
+                self.restyle();
+            }
             // Removing the focused element leaves nothing focused (keys go to the document again), as in a browser.
             let lost = self.interaction.focus.filter(|f| !self.doc.borrow().is_attached(*f));
             if let Some(old) = lost {
@@ -1355,6 +1455,7 @@ impl Page {
         let view = Rc::new(RefCell::new(View {
             doc: doc.clone(),
             seen_version: doc.borrow().version,
+            dom_restyles: 0,
             styles: StyleMap::clone(&styles),
             base: None,
             animator: Animator::new(),

@@ -1,0 +1,27 @@
+<!doctype html>
+<html window-title="Nile Gallery" window-width="1180" window-height="820" window-min-width="800" window-min-height="600" window-alignment="5" window-frame="solid-with-shadow" window-material="mica">
+<head>
+<meta charset="utf-8">
+<meta name="color-scheme" content="light dark">
+<title>Nile Gallery</title>
+<include src="../../themes/system/windows.htm"></include>
+<link rel="stylesheet" href="../../themes/utilities/nile.css">
+<link rel="stylesheet" href="gallery.css">
+</head>
+<body class="m-0 font-sans text-sm">
+<header class="titlebar" role="window-caption">
+  <div class="app-mark">N</div><span>Nile Gallery</span>
+  <div class="search-wrap"><span id="search-icon"></span><input id="search" type="search" aria-label="Search controls" placeholder="Search controls and examples"></div>
+  <div class="grow"></div>
+  <button class="caption" role="window-minimize" aria-label="Minimize">&#x2212;</button>
+  <button class="caption" role="window-maximize" aria-label="Maximize" id="maximize">&#x25a1;</button>
+  <button class="caption close" role="window-close" aria-label="Close">&#x2715;</button>
+</header>
+<div class="app-shell">
+  <aside><div class="nav-heading">EXPLORE NILE</div><nav id="navigation" aria-label="Gallery navigation"></nav><div class="nav-footer"><span class="engine-dot"></span> Built with Nile<span class="text-muted text-xs">HTML · CSS · JavaScript</span></div></aside>
+  <main id="main" tabindex="-1"><div id="content"></div></main>
+</div>
+<div id="announcement" class="sr-only" role="status"></div>
+<script type="module" src="gallery.js"></script>
+</body>
+</html>

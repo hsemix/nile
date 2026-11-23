@@ -4683,8 +4683,56 @@ fn bench_grid_scroll() {
         p.paint(&mut px, w, h, 1.0);
     }
     p.pointer_moved(700.0, 300.0);
-    for step in [18.0f32, 60.0, 120.0] {
+    if std::env::var_os("NILE_BENCH_PATCH").is_some() {
+        js(&mut p, r#"(function(){
+          const G = customElements.get('nile-grid').prototype;
+          window.__prof = { paint: 0, paints: 0, make: 0, makes: 0, fill: 0, fills: 0, rows: 0 };
+          const wrap = (name, key) => { const o = G[name]; G[name] = function(...a){ const t = performance.now(); const r = o.apply(this, a); __prof[key] += performance.now() - t; __prof[key + 's']++; return r; }; };
+          wrap('_paint', 'paint'); wrap('_makeRow', 'make'); wrap('_fill', 'fill');
+        })()"#);
+    }
+    if std::env::var_os("NILE_BENCH_MICRO").is_some() {
+        eprintln!("{}", js(&mut p, r#"(function(){
+          const host = document.createElement('div'); document.body.appendChild(host);
+          const el = document.createElement('div'); host.appendChild(el);
+          for (let i = 0; i < 5; i++) { const c = document.createElement('div'); el.appendChild(c); }
+          const N = 2000, out = [];
+          const bench = (name, f) => { const t = performance.now(); for (let i = 0; i < N; i++) f(i); out.push(name + ' ' + ((performance.now() - t) * 1000 / N).toFixed(1) + 'us'); };
+          bench('String(i)', (i) => String(i));
+          bench('setAttribute const', () => el.setAttribute('aria-rowindex', '5'));
+          bench('setAttribute new name', (i) => el.setAttribute('data-x' + (i % 8), '5'));
+          bench('setAttribute', (i) => el.setAttribute('aria-rowindex', String(i)));
+          bench('removeAttribute', () => el.removeAttribute('aria-selected'));
+          bench('getAttribute', () => el.getAttribute('aria-rowindex'));
+          bench('getAttribute', () => el.getAttribute('aria-rowindex'));
+          bench('hasAttribute', () => el.hasAttribute('aria-selected'));
+          bench('style.top=', (i) => { el.style.top = i + 'px'; });
+          bench('style.display=', (i) => { el.style.display = i % 2 ? 'none' : ''; });
+          bench('className=', (i) => { el.className = 'nile-grid-row' + (i % 2 ? ' nile-odd' : ''); });
+          bench('classList.add', () => el.classList.add('x'));
+          bench('classList.remove', () => el.classList.remove('x'));
+          bench('children[c]', (i) => el.children[i % 5]);
+          bench('firstChild', () => el.firstChild);
+          bench('textContent=', (i) => { el.children[0].textContent = 'v' + i; });
+          bench('textContent= same', () => { el.children[0].textContent = 'same'; });
+          bench('createElement', () => document.createElement('div'));
+          bench('append+remove', () => { const c = document.createElement('div'); el.appendChild(c); c.remove(); });
+          bench('empty loop', () => {});
+          bench('Map.has', (() => { const m = new Map(); return (i) => m.has(i); })());
+          return out.join('\n');
+        })()"#));
+    }
+    if let Ok(code) = std::env::var("NILE_BENCH_JS") {
+        let t = Instant::now();
+        let r = js(&mut p, &code);
+        eprintln!("NILE_BENCH_JS: {r} in {:.0} ms", t.elapsed().as_secs_f64() * 1e3);
+        return;
+    }
+    // NILE_BENCH_LOOPS=N repeats the three wheel sizes N times, long enough for a sampling profiler.
+    let loops = std::env::var("NILE_BENCH_LOOPS").ok().and_then(|v| v.parse().ok()).unwrap_or(1usize);
+    for step in std::iter::repeat_n([18.0f32, 60.0, 120.0], loops).flatten() {
         let mut rows = Vec::new();
+        let mut slow: Vec<String> = Vec::new();
         let (mut js_ms, mut sync_ms, mut paint_ms, mut worst) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
         let n = 40;
         for _ in 0..n {
@@ -4707,6 +4755,9 @@ fn bench_grid_scroll() {
             paint_ms += c;
             worst = worst.max(total);
             rows.push(total);
+            if total > 10.0 {
+                slow.push(format!("{total:.1} = scripts {a:.1} + sync {b:.1} + paint {c:.1}"));
+            }
         }
         eprintln!(
             "wheel {step:>5}px: scripts {:.2} ms, relayout {:.2} ms, paint {:.2} ms (avg), worst frame {:.1} ms",
@@ -4715,7 +4766,14 @@ fn bench_grid_scroll() {
             paint_ms / n as f64,
             worst
         );
+        eprintln!("  document nodes: {}", p.doc.borrow().nodes.len());
+        if std::env::var_os("NILE_BENCH_PATCH").is_some() {
+            eprintln!("  grid js: {}", js(&mut p, "JSON.stringify(window.__prof)"));
+        }
         eprintln!("  frames: {}", rows.iter().map(|m| format!("{m:.0}")).collect::<Vec<_>>().join(" "));
+        if !slow.is_empty() {
+            eprintln!("  frames over 10 ms: {}", slow.join(" | "));
+        }
     }
 }
 
@@ -6151,4 +6209,291 @@ fn a_dark_only_page_wants_dark_window_chrome() {
     assert!(wants("dark"));
     assert!(!wants("light dark"), "follows the system");
     assert!(!wants("light"));
+}
+
+#[test]
+fn gallery_navigation_search_and_live_samples() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/gallery");
+    let mut p = Page::load(root.join("index.html"), (1180.0, 820.0), 0.0);
+    p.layout(1180.0, 820.0);
+    // The offscreen announcement must not add a page scrollbar over the title bar.
+    assert!(p.view.borrow_mut().layout().content_height <= 820.0);
+    assert!(p.scrollbar_at(1179.0, 20.0).is_none());
+    assert!(p.scrollbar_at(1179.0, 200.0).is_some_and(|(node, _, _)| node.is_some()));
+    assert_eq!(js(&mut p, "document.querySelectorAll('.control-card').length"), "16");
+    assert_eq!(js(&mut p, "document.querySelector('h1').textContent"), "Welcome to Nile Gallery");
+    js(&mut p, "document.getElementById('search').value='SLIDER'; document.getElementById('search').dispatchEvent(new Event('input', {bubbles:true}));");
+    assert_eq!(js(&mut p, "document.querySelectorAll('.control-card').length"), "1");
+    assert_eq!(js(&mut p, "document.querySelector('.control-card h3').textContent"), "Slider");
+    js(&mut p, "document.querySelector('[data-page=slider]').click();");
+    assert_eq!(js(&mut p, "document.querySelector('h1').textContent"), "Slider");
+    js(&mut p, "document.getElementById('demo-slider').value='75'; document.getElementById('demo-slider').dispatchEvent(new Event('input', {bubbles:true}));");
+    assert_eq!(js(&mut p, "document.getElementById('event-output').textContent"), "Volume: 75%");
+    js(&mut p, "document.querySelector('[data-action=source]').click();");
+    assert_eq!(js(&mut p, "document.getElementById('source').style.display"), "block");
+    assert_eq!(js(&mut p, "document.getElementById('source').textContent.includes('type=\"range\"')"), "true");
+    js(&mut p, "document.querySelector('[data-page=all]').click();");
+    // Visit every live sample: custom elements must mount without throwing.
+    for id in ["datagrid", "button", "checkbox", "radio", "textbox", "password", "select", "tabs", "accordion", "calendar", "dialog", "toast", "progress", "utilities", "colors"] {
+        js(&mut p, &format!("document.querySelector('[data-page={id}]').click();"));
+        p.layout(1180.0, 820.0);
+        assert_eq!(js(&mut p, "document.querySelectorAll('#live').length"), "1", "sample {id}");
+        if id == "datagrid" {
+            assert_eq!(js(&mut p, "document.getElementById('demo-grid').rowCount"), "1000");
+            js(&mut p, "document.getElementById('demo-grid').select(0, 1);");
+            assert_eq!(js(&mut p, "document.getElementById('demo-grid').selectedCount"), "2");
+            js(&mut p, "document.getElementById('grid-filter').value='Audio';document.getElementById('grid-filter').dispatchEvent(new Event('input'));");
+            assert_eq!(js(&mut p, "document.getElementById('demo-grid').rowCount"), "125");
+            js(&mut p, "document.getElementById('demo-grid').sortBy('stock', 'desc');");
+            assert_eq!(js(&mut p, "document.getElementById('demo-grid').sortKey"), "stock");
+            js(&mut p, "document.getElementById('grid-filter').value='no-such-product';document.getElementById('grid-filter').dispatchEvent(new Event('input'));");
+            assert_eq!(js(&mut p, "document.getElementById('demo-grid').rowCount"), "0");
+            js(&mut p, "document.getElementById('grid-reset').click();");
+            assert_eq!(js(&mut p, "document.getElementById('demo-grid').rowCount"), "1000");
+            assert_eq!(js(&mut p, "document.getElementById('demo-grid').selectedCount"), "0");
+            assert_eq!(js(&mut p, "document.getElementById('demo-grid').edit(0, 'stock'); document.getElementById('demo-grid').editing.key"), "stock");
+            js(&mut p, "document.querySelector('#demo-grid .nile-grid-editor').value='42';document.getElementById('demo-grid').commitEdit();");
+            assert_eq!(js(&mut p, "document.getElementById('demo-grid').rows[0].stock"), "42");
+        }
+        if id == "button" {
+            js(&mut p, "document.getElementById('demo-button').click();");
+            assert_eq!(js(&mut p, "document.getElementById('event-output').textContent"), "Accent button clicked");
+        }
+        if id == "dialog" {
+            js(&mut p, "document.getElementById('demo-dialog').click();");
+            assert_eq!(js(&mut p, "document.querySelectorAll('nile-dialog[open]').length"), "1");
+            js(&mut p, "document.querySelector('nile-dialog').close(false);");
+        }
+        let mut pixels = vec![0u8; 1180 * 820 * 4];
+        p.paint(&mut pixels, 1180, 820, 1.0);
+        if id == "progress" {
+            js(&mut p, "document.getElementById('demo-advance').click();");
+            assert_eq!(js(&mut p, "document.getElementById('demo-progress').getAttribute('value')"), "50");
+        }
+        js(&mut p, "document.querySelector('[data-page=all]').click();");
+    }
+    js(&mut p, "document.getElementById('search').value='no-such-control'; document.getElementById('search').dispatchEvent(new Event('input', {bubbles:true}));");
+    assert_eq!(js(&mut p, "document.querySelector('.empty h2').textContent"), "No controls found");
+    js(&mut p, "document.querySelector('[data-action=clear]').click();");
+    assert_eq!(js(&mut p, "document.querySelectorAll('.control-card').length"), "16");
+    assert!(!log(&p).iter().any(|line| line.contains("Error")), "{:?}", log(&p));
+}
+
+/// After scripts changed the page, every attached node's style must equal a full restyle's.
+fn assert_styles_match_full_cascade(p: &mut Page, what: &str) {
+    p.sync();
+    let v = p.view.borrow();
+    let doc = p.doc.borrow();
+    let fresh = nile_style::compute_styles_in(&doc, &v.interaction, v.viewport);
+    // While transitions or animations run, `styles` shows in-between values and `base` holds the targets.
+    let mine = v.base.as_ref().unwrap_or(&v.styles);
+    for (i, n) in doc.nodes.iter().enumerate() {
+        let id = NodeId(i);
+        if !doc.is_attached(id) {
+            continue;
+        }
+        assert!(mine.get(id) == fresh.get(id), "{what}: node {i} <{}> differs from a full restyle", n.tag().unwrap_or("#text"));
+    }
+}
+
+#[test]
+fn incremental_restyle_matches_a_full_cascade() {
+    let (mut p, path) = page(
+        r#"<style>
+             .a { color: #123456; padding: 4px }
+             .a .deep { color: #654321 }
+             .on { background: #ff0000; width: 10px }
+             li:nth-child(odd) { margin-left: 3px }
+             li:first-child { margin-top: 7px }
+             p:empty { height: 9px }
+           </style>
+           <body><div id="a" class="a"><ul id="l"><li>1</li><li>2</li><li>3</li></ul><p id="e">x</p></div>
+           <div id="b"><span class="deep" id="s">s</span></div></body>"#,
+        "incremental-restyle",
+    );
+    p.sync();
+    let before = p.view.borrow().dom_restyles;
+    let js = |p: &mut Page, code: &str| {
+        js(p, code);
+        assert_styles_match_full_cascade(p, code);
+    };
+    js(&mut p, "document.getElementById('a').className = 'a on'");
+    js(&mut p, "document.getElementById('b').className = 'a'");
+    js(&mut p, "document.getElementById('s').style.width = '33px'");
+    js(&mut p, "const li = document.createElement('li'); li.textContent = 'new'; document.getElementById('l').insertBefore(li, document.getElementById('l').firstChild)");
+    js(&mut p, "document.getElementById('l').removeChild(document.getElementById('l').lastElementChild)");
+    js(&mut p, "document.getElementById('e').textContent = ''");
+    js(&mut p, "document.getElementById('e').textContent = 'back'");
+    js(&mut p, "document.getElementById('s').textContent = 'changed'; document.getElementById('s').textContent = 'again'");
+    js(&mut p, "document.getElementById('b').appendChild(document.getElementById('l'))");
+    js(&mut p, "const d = document.createElement('div'); d.className = 'a'; d.innerHTML = '<i class=deep>x</i>'; document.getElementById('b').appendChild(d)");
+    js(&mut p, "const x = document.createElement('div'); x.className = 'a on'; x.appendChild(document.createElement('span')); x.firstChild.className = 'deep'; document.body.appendChild(x)");
+    assert!(p.view.borrow().dom_restyles > before, "the changes inside <body> restyle incrementally");
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn incremental_restyle_follows_sibling_combinators() {
+    let (mut p, path) = page(
+        r#"<style> .x + .y { color: #111111 } .x ~ .z { color: #222222 } .y { padding: 1px } </style>
+           <body><div id="r"><i class="x" id="x"></i><i class="y" id="y"></i><i id="m"></i><i class="z" id="z"></i></div></body>"#,
+        "incremental-siblings",
+    );
+    p.sync();
+    for code in [
+        "document.getElementById('x').className = ''",
+        "document.getElementById('x').className = 'x'",
+        "document.getElementById('m').className = 'x'",
+        "document.getElementById('r').removeChild(document.getElementById('x'))",
+        "document.getElementById('r').insertBefore(document.createElement('i'), document.getElementById('y'))",
+    ] {
+        js(&mut p, code);
+        assert_styles_match_full_cascade(&mut p, code);
+    }
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn style_sheet_changes_and_has_rules_restyle_everything() {
+    let (mut p, path) = page(r#"<body><div id="a" class="a">x</div><p id="p">y</p></body>"#, "incremental-sheets");
+    p.sync();
+    let n = p.view.borrow().dom_restyles;
+    js(&mut p, "const s = document.createElement('style'); s.textContent = '.a { color: #aa0000 } p { color: #00aa00 }'; document.body.appendChild(s)");
+    assert_styles_match_full_cascade(&mut p, "a style element inserted");
+    js(&mut p, "document.querySelector('style').textContent = '.a { color: #0000aa }'");
+    assert_styles_match_full_cascade(&mut p, "a style element's text changed");
+    assert_eq!(p.view.borrow().dom_restyles, n, "style sheet changes take the full path");
+    js(&mut p, "document.getElementById('a').className = ''");
+    assert_styles_match_full_cascade(&mut p, "after");
+    let _ = std::fs::remove_file(path);
+    let (mut p, path) = page(r#"<style>.w:has(.k) { color: #abcdef }</style><body><div class="w" id="w"><i id="i"></i></div></body>"#, "incremental-has");
+    p.sync();
+    js(&mut p, "document.getElementById('i').className = 'k'");
+    assert_styles_match_full_cascade(&mut p, "a :has() rule");
+    assert_eq!(p.view.borrow().dom_restyles, 0, ":has() rules take the full path");
+    let _ = std::fs::remove_file(path);
+}
+
+/// Every example page, driven a little (timers, clicks on its buttons), keeps the incrementally restyled styles
+/// equal to a full cascade. Slow, so `--ignored`: `cargo test --release -p nile-engine examples_restyle -- --ignored`.
+#[test]
+#[ignore]
+fn examples_restyle_incrementally_like_a_full_cascade() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
+    let mut files: Vec<PathBuf> = Vec::new();
+    for e in std::fs::read_dir(&root).unwrap().flatten() {
+        let path = e.path();
+        if path.extension().is_some_and(|x| x == "html" || x == "htm") {
+            files.push(path);
+        } else if path.is_dir() {
+            for name in ["index.html", "index.htm"] {
+                if path.join(name).exists() {
+                    files.push(path.join(name));
+                }
+            }
+        }
+    }
+    files.sort();
+    let (mut pages, mut incremental) = (0, 0u32);
+    for file in files {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut p = Page::load(file.clone(), (900.0, 700.0), 0.0);
+            p.layout(900.0, 700.0);
+            let mut steps: Vec<String> = vec!["load".into()];
+            for _ in 0..4 {
+                std::thread::sleep(Duration::from_millis(30));
+                p.run_timers();
+                p.sync();
+                assert_styles_match_full_cascade(&mut p, &format!("{} after timers", file.display()));
+            }
+            let buttons: Vec<NodeId> = {
+                let d = p.doc.borrow();
+                d.nodes.iter().enumerate().filter(|(i, n)| n.tag() == Some("button") && d.is_attached(NodeId(*i))).map(|(i, _)| NodeId(i)).take(6).collect()
+            };
+            for b in buttons {
+                let rect = p.view.borrow_mut().layout().node_rect(b);
+                if let Some(r) = rect {
+                    p.pointer_moved(r.x + r.width / 2.0, r.y + r.height / 2.0);
+                    p.press();
+                    p.release();
+                    p.run_timers();
+                    steps.push(format!("click {}", b.0));
+                    assert_styles_match_full_cascade(&mut p, &format!("{} after {}", file.display(), steps.last().unwrap()));
+                }
+            }
+            let n = p.view.borrow().dom_restyles;
+            n
+        }));
+        match result {
+            Ok(n) => {
+                pages += 1;
+                incremental += n;
+            }
+            Err(e) => {
+                let msg = e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default();
+                if msg.contains("differs from a full restyle") {
+                    panic!("{msg}");
+                }
+                eprintln!("skipped {} ({msg})", file.display());
+            }
+        }
+    }
+    eprintln!("{pages} example pages checked, {incremental} incremental restyles compared");
+}
+
+#[test]
+fn tree_accessors_agree_with_the_child_list() {
+    let (mut p, path) = page(r#"<body><div id="d">a<b id="b1">1</b>t<i id="i1">2</i><u id="u1">3</u>z</div><p id="e"></p></body>"#, "tree-accessors");
+    let q = |p: &mut Page, code: &str| js(p, code);
+    assert_eq!(q(&mut p, "const d = document.getElementById('d'); d.childNodes.length + ',' + d.children.length + ',' + d.childElementCount"), "6,3,3");
+    assert_eq!(q(&mut p, "[d.firstChild.nodeType, d.lastChild.nodeType, d.firstElementChild.id, d.lastElementChild.id].join()"), "3,3,b1,u1");
+    assert_eq!(q(&mut p, "const b1 = document.getElementById('b1'); [b1.nextSibling.nodeType, b1.previousSibling.nodeType, b1.nextElementSibling.id, b1.previousElementSibling].map(String).join()"), "3,3,i1,null");
+    assert_eq!(q(&mut p, "const u1 = document.getElementById('u1'); [u1.nextSibling.nodeType, u1.nextSibling.nextSibling, u1.nextElementSibling, u1.previousElementSibling.id].map(String).join()"), "3,null,null,i1");
+    assert_eq!(q(&mut p, "const e = document.getElementById('e'); [e.firstChild, e.lastChild, e.firstElementChild, e.lastElementChild, e.childElementCount, e.children.length].map(String).join()"), "null,null,null,null,0,0");
+    assert_eq!(q(&mut p, "const x = document.createElement('i'); [x.nextSibling, x.previousSibling, x.parentNode, x.firstChild].map(String).join()"), "null,null,null,null");
+    assert_eq!(q(&mut p, "d.children.map((c) => c.id).join()"), "b1,i1,u1");
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn mutation_observers_see_what_they_ask_for() {
+    let (mut p, path) = page(
+        r#"<body><div id="root"><span id="s">x</span><p id="p"></p></div><div id="other"></div>
+           <input id="in" type="text"></body>"#,
+        "mutation-observers",
+    );
+    js(&mut p, r#"
+        window.rec = [];
+        const add = (name, target, opts) => { const o = new MutationObserver((rs) => { for (const r of rs) window.rec.push(name + ':' + r.type + ':' + (r.attributeName || '') + ':' + r.target.id + ':' + r.addedNodes.length + '/' + r.removedNodes.length + ':' + (r.oldValue === null ? 'null' : r.oldValue)); }); o.observe(target, opts); return o; };
+        add('attrs', document.getElementById('root'), { attributes: true, subtree: true, attributeOldValue: true });
+        add('filtered', document.getElementById('root'), { attributes: true, attributeFilter: ['title'], subtree: true });
+        add('kids', document.getElementById('root'), { childList: true, subtree: true });
+        add('chars', document.getElementById('s'), { characterData: true, subtree: true });
+    "#);
+    js(&mut p, "(function () { const s = document.getElementById('s'); s.setAttribute('title', 'a'); s.setAttribute('data-k', '1'); s.setAttribute('title', 'a'); s.removeAttribute('data-k'); document.getElementById('other').setAttribute('title', 'no'); })()");
+    p.run_timers();
+    let log = js(&mut p, "window.rec.slice().sort().join('|')");
+    assert_eq!(
+        log,
+        "attrs:attributes:data-k:s:0/0:1|attrs:attributes:data-k:s:0/0:null|attrs:attributes:title:s:0/0:null|filtered:attributes:title:s:0/0:null",
+        "attribute records follow the options, the old value and the observed subtree; an unchanged value is no change"
+    );
+    js(&mut p, "(function () { window.rec.length = 0; const s = document.getElementById('s'); s.textContent = 'y'; s.firstChild.data = 'z'; document.getElementById('p').appendChild(document.createElement('b')); document.getElementById('p').textContent = ''; })()");
+    p.run_timers();
+    let log = js(&mut p, "window.rec.slice().sort().join('|')");
+    assert!(log.contains("kids:childList::p:1/0"), "an added element: {log}");
+    assert!(log.contains("kids:childList::p:0/1"), "a removed element: {log}");
+    assert!(log.contains("chars:characterData::undefined:0/0:y"), "text data changes: {log}");
+    assert!(log.contains("kids:childList::s:"), "the user's observer still sees text nodes come and go: {log}");
+    // Custom elements still get their callbacks (their internal observer only follows elements).
+    js(&mut p, r#"(function () {
+        window.cc = [];
+        customElements.define('x-t', class extends HTMLElement { connectedCallback() { cc.push('in'); } disconnectedCallback() { cc.push('out'); } });
+        const t = document.createElement('x-t'); document.getElementById('root').appendChild(t); window.t = t;
+    })()"#);
+    p.run_timers();
+    js(&mut p, "t.remove(); document.getElementById('root').textContent = 'plain text'");
+    p.run_timers();
+    assert_eq!(js(&mut p, "cc.join()"), "in,out");
+    let _ = std::fs::remove_file(path);
 }

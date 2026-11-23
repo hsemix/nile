@@ -187,16 +187,10 @@
     get parentNode() { return wrap(N.parent(this._id)); }
     get parentElement() { const p = this.parentNode; return p && p.nodeType === 1 ? p : null; }
     get childNodes() { return N.childNodes(this._id).map(wrap); }
-    get firstChild() { return this.childNodes[0] || null; }
-    get lastChild() { const c = this.childNodes; return c[c.length - 1] || null; }
-    get nextSibling() { return this._sibling(1); }
-    get previousSibling() { return this._sibling(-1); }
-    _sibling(d) {
-      const p = this.parentNode;
-      if (!p) return null;
-      const c = p.childNodes;
-      return c[c.indexOf(this) + d] || null;
-    }
+    get firstChild() { return wrap(N.firstChild(this._id)); }
+    get lastChild() { return wrap(N.lastChild(this._id)); }
+    get nextSibling() { return wrap(N.nextSibling(this._id)); }
+    get previousSibling() { return wrap(N.prevSibling(this._id)); }
     get textContent() { return N.text(this._id); }
     set textContent(v) { N.setText(this._id, String(v)); }
     get isConnected() {
@@ -301,10 +295,10 @@
       return on;
     }
     getAttributeNames() { return N.attrNames(this._id); }
-    get children() { return this.childNodes.filter((n) => n.nodeType === 1); }
-    get childElementCount() { return this.children.length; }
-    get firstElementChild() { return this.children[0] || null; }
-    get lastElementChild() { const c = this.children; return c[c.length - 1] || null; }
+    get children() { return N.elementChildren(this._id).map(wrap); }
+    get childElementCount() { return N.elementChildren(this._id).length; }
+    get firstElementChild() { const c = N.elementChildren(this._id); return c.length ? wrap(c[0]) : null; }
+    get lastElementChild() { const c = N.elementChildren(this._id); return c.length ? wrap(c[c.length - 1]) : null; }
     get nextElementSibling() { for (let n = this.nextSibling; n; n = n.nextSibling) if (n.nodeType === 1) return n; return null; }
     get previousElementSibling() { for (let n = this.previousSibling; n; n = n.previousSibling) if (n.nodeType === 1) return n; return null; }
     get innerHTML() { return N.innerHTML(this._id); }

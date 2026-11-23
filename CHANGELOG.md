@@ -17,6 +17,10 @@ the section becomes that version's.
 
 #### Changed
 
+- Scripts changing the page restyle only what they can reach, not the whole page: the document records its mutations and a change to a few elements cascades again just their subtrees (falling back to a full restyle for style sheets, `:has()`, generated content and a few other cases). A full restyle is also cheaper: each element tries only the rules whose selectors end in its id, class or tag, and the selector analysis is cached per sheet. Scrolling the 100,000-row `<nile-grid>` drops its worst frame from 15-22 ms to 8-13 ms and the Word example's wheel frame from 5.1 ms to 1.9 ms on average.
+- `textContent` on an element whose only child is a text node updates that node in place instead of creating a new one each time, so a label or table cell updated again and again no longer grows the document (and slows every restyle) for the whole session.
+- Text shaping is cached: a relayout (a script changing the page, a resize) no longer shapes every unchanged paragraph again, which was most of the time a layout took. On the 100,000-row `<nile-grid>` page a layout drops from about 3.8 ms to 1.5 ms and the worst wheel frame to a median of 7-12 ms (from 15-22 ms before this round of work); `NILE_SHAPE_CACHE=off` turns it off.
+- Scripts talk to the document faster: `children`, `firstChild`, `lastChild` and the sibling getters no longer build the whole child list, and `MutationObserver` bookkeeping (which every page with form controls pays for) skips work nobody asked for and finds ancestors natively. Setting `textContent` costs 7.8 µs instead of 28 µs and `setAttribute` 1.4 µs instead of 4.7 µs; a `<nile-grid>` row is drawn in 0.05 ms instead of 0.26 ms, and its worst wheel frame is a median of 6-8 ms (15-22 ms at the start of this round of performance work).
 - Windows: in dark mode the system accent (`AccentColor`, `bg-accent`, focus rings, selections) is the lighter shade Windows 11's own controls use there (`SystemAccentColorLight2`, from the registry's accent palette), with dark text on it; light mode is unchanged.
 
 #### Fixed

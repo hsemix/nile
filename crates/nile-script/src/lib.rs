@@ -619,6 +619,49 @@ fn install_natives(
         let d = d.borrow();
         node(id).map(|n| d.node(n).children.iter().map(|c| c.0 as i32).collect()).unwrap_or_default()
     }));
+    // Tree accessors that don't build the whole child list (a row of a grid asks for one cell at a time).
+    native!("firstChild", with_doc!(d => move |id: i32| -> i32 {
+        let d = d.borrow();
+        id_out(node(id).and_then(|n| d.node(n).children.first().copied()))
+    }));
+    native!("lastChild", with_doc!(d => move |id: i32| -> i32 {
+        let d = d.borrow();
+        id_out(node(id).and_then(|n| d.node(n).children.last().copied()))
+    }));
+    native!("nextSibling", with_doc!(d => move |id: i32| -> i32 {
+        let d = d.borrow();
+        id_out(node(id).and_then(|n| {
+            let kids = &d.node(d.node(n).parent?).children;
+            let at = kids.iter().position(|c| *c == n)?;
+            kids.get(at + 1).copied()
+        }))
+    }));
+    native!("prevSibling", with_doc!(d => move |id: i32| -> i32 {
+        let d = d.borrow();
+        id_out(node(id).and_then(|n| {
+            let kids = &d.node(d.node(n).parent?).children;
+            let at = kids.iter().position(|c| *c == n)?;
+            kids.get(at.checked_sub(1)?).copied()
+        }))
+    }));
+    native!("elementChildren", with_doc!(d => move |id: i32| -> Vec<i32> {
+        let d = d.borrow();
+        node(id).map(|n| d.node(n).children.iter().filter(|c| matches!(d.node(**c).kind, NodeKind::Element { .. })).map(|c| c.0 as i32).collect()).unwrap_or_default()
+    }));
+    // `node` is `root` or inside it.
+    native!("isInside", with_doc!(d => move |root: i32, id: i32| -> bool {
+        let d = d.borrow();
+        let (Some(root), Some(mut cur)) = (node(root), node(id)) else { return false };
+        loop {
+            if cur == root {
+                return true;
+            }
+            match d.node(cur).parent {
+                Some(p) => cur = p,
+                None => return false,
+            }
+        }
+    }));
     native!("docElement", with_doc!(d => move || -> i32 {
         let d = d.borrow();
         id_out(d.node(Document::ROOT).children.iter().copied().find(|c| d.node(*c).tag() == Some("html")))

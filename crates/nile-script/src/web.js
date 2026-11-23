@@ -303,26 +303,49 @@
       if (records.length) { try { o._cb(records, o); } catch (e) { report(e); } }
     }
   };
-  const within = (root, node) => { for (let n = node; n; n = n.parentNode) if (n === root) return true; return false; };
+  const within = (root, node) => N.isInside(root._id, node._id);
+  // What the observers ask for in all, so a change nobody watches for costs nothing (every page with form controls
+  // has two internal observers, and each DOM write used to be walked up the tree for them).
+  let want = { childList: false, childText: false, characterData: false, attributes: false, attrAll: false, attrNames: new Set() };
+  const reinterest = () => {
+    want = { childList: false, childText: false, characterData: false, attributes: false, attrAll: false, attrNames: new Set() };
+    for (const o of observers) {
+      for (const opt of o._targets.values()) {
+        if (opt.childList) { want.childList = true; if (!o._elementsOnly) want.childText = true; }
+        if (opt.characterData) want.characterData = true;
+        if (opt.attributes) {
+          want.attributes = true;
+          if (opt.attributeFilter) for (const n of opt.attributeFilter) want.attrNames.add(n); else want.attrAll = true;
+        }
+      }
+    }
+  };
+  const wantsAttr = (name) => want.attributes && (want.attrAll || want.attrNames.has(name));
+  const hasElement = (list) => { for (const n of list) if (n.nodeType === 1) return true; return false; };
   const record = (type, target, extra) => {
     if (!observers.size || !target) return;
+    let queued = false;
     for (const o of observers) {
+      // An observer that only tracks elements coming and going (custom elements, control validation) has no use
+      // for a text node's change.
+      if (type === "childList" && o._elementsOnly && !(hasElement(extra.addedNodes || []) || hasElement(extra.removedNodes || []))) continue;
       for (const [root, opt] of o._targets) {
         const ok = type === "childList" ? opt.childList : type === "attributes" ? opt.attributes && (!opt.attributeFilter || opt.attributeFilter.includes(extra.attributeName)) : opt.characterData;
         if (ok && (target === root || (opt.subtree && within(root, target)))) {
           o._queue.push({ type, target, addedNodes: [], removedNodes: [], previousSibling: null, nextSibling: null, attributeName: null, oldValue: null, ...extra });
+          queued = true;
           break;
         }
       }
     }
-    if (!pending) { pending = true; Promise.resolve().then(deliver); }
+    if (queued && !pending) { pending = true; Promise.resolve().then(deliver); }
   };
   if (N && typeof N.append === "function") {
     const wrapN = (name, fn) => {
       const orig = N[name];
       N[name] = function (...a) { return fn(orig.bind(N), ...a); };
     };
-    const live = () => observers.size > 0;
+    const live = () => want.childList;
     wrapN("append", (orig, p, c) => {
       const from = live() ? N.parent(c) : -1;
       const r = orig(p, c);
@@ -348,30 +371,41 @@
       return r;
     });
     wrapN("setAttr", (orig, id, name, value) => {
-      const old = live() ? N.getAttr(id, name) : null;
+      if (!wantsAttr(name)) return orig(id, name, value);
+      const old = N.getAttr(id, name);
       const r = orig(id, name, value);
-      if (live() && old !== value) record("attributes", wrap(id), { attributeName: name, oldValue: old ?? null });
+      if (old !== value) record("attributes", wrap(id), { attributeName: name, oldValue: old ?? null });
       return r;
     });
     wrapN("removeAttr", (orig, id, name) => {
-      const old = live() ? N.getAttr(id, name) : null;
+      if (!wantsAttr(name)) return orig(id, name);
+      const old = N.getAttr(id, name);
       const r = orig(id, name);
-      if (live() && old != null) record("attributes", wrap(id), { attributeName: name, oldValue: old });
+      if (old != null) record("attributes", wrap(id), { attributeName: name, oldValue: old });
       return r;
     });
+    // The children of `id` that an observer could care about: all of them, or only the elements.
+    const kidsOf = (id) => (want.childText ? N.childNodes(id) : N.elementChildren(id)).map(wrap);
     wrapN("setText", (orig, id, text) => {
-      const kids = live() ? N.childNodes(id).map(wrap) : [];
-      const isText = live() && N.nodeType(id) === 3;
-      const old = isText ? N.text(id) : null;
+      if (N.nodeType(id) === 3) {
+        if (!want.characterData) return orig(id, text);
+        const old = N.text(id);
+        const r = orig(id, text);
+        record("characterData", wrap(id), { oldValue: old });
+        return r;
+      }
+      if (!live()) return orig(id, text);
+      const kids = kidsOf(id);
       const r = orig(id, text);
-      if (isText) record("characterData", wrap(id), { oldValue: old });
-      else if (live()) record("childList", wrap(id), { removedNodes: kids, addedNodes: N.childNodes(id).map(wrap) });
+      const now = kidsOf(id);
+      if (kids.length || now.length) record("childList", wrap(id), { removedNodes: kids, addedNodes: now });
       return r;
     });
     wrapN("setInnerHTML", (orig, id, html) => {
-      const kids = live() ? N.childNodes(id).map(wrap) : [];
+      if (!live()) return orig(id, html);
+      const kids = kidsOf(id);
       const r = orig(id, html);
-      if (live()) record("childList", wrap(id), { removedNodes: kids, addedNodes: N.childNodes(id).map(wrap) });
+      record("childList", wrap(id), { removedNodes: kids, addedNodes: kidsOf(id) });
       return r;
     });
   }
@@ -387,8 +421,9 @@
       if (!opt.childList && !opt.attributes && !opt.characterData) throw new TypeError("The options must request childList, attributes or characterData");
       this._targets.set(target, opt);
       observers.add(this);
+      reinterest();
     }
-    disconnect() { this._targets.clear(); this._queue.length = 0; observers.delete(this); }
+    disconnect() { this._targets.clear(); this._queue.length = 0; observers.delete(this); reinterest(); }
     takeRecords() { return this._queue.splice(0); }
   };
 
@@ -2393,6 +2428,7 @@
         }
       });
     }
+    ceWatch._elementsOnly = true;
     ceWatch.observe(document, { childList: true, subtree: true });
   };
   g.customElements = {
@@ -2956,12 +2992,14 @@
     const again = (e) => { const t = e.target; if (t && t.nodeType === 1) { revalidate(t); if (t.localName === "input" && kindOf(t) === "radio") refreshAll(t.closest("form") || document.documentElement); } };
     document.addEventListener("input", again, true);
     document.addEventListener("change", again, true);
-    new MutationObserver((records) => {
+    const validity = new MutationObserver((records) => {
       for (const r of records) {
         if (r.type === "attributes") revalidate(r.target);
         else for (const n of r.addedNodes) if (n.nodeType === 1) { revalidate(n); if (n.querySelectorAll) refreshAll(n); }
       }
-    }).observe(document.documentElement, { attributes: true, childList: true, subtree: true, attributeFilter: ["required", "min", "max", "step", "pattern", "minlength", "maxlength", "type", "value", "disabled", "readonly", "checked"] });
+    });
+    validity._elementsOnly = true;
+    validity.observe(document.documentElement, { attributes: true, childList: true, subtree: true, attributeFilter: ["required", "min", "max", "step", "pattern", "minlength", "maxlength", "type", "value", "disabled", "readonly", "checked"] });
   }
   Object.defineProperty(g, "__sciterModule", { value: sciterModule });
   Object.defineProperty(g, "__envModule", { value: envModule });
