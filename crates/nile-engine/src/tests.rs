@@ -6497,3 +6497,56 @@ fn mutation_observers_see_what_they_ask_for() {
     assert_eq!(js(&mut p, "cc.join()"), "in,out");
     let _ = std::fs::remove_file(path);
 }
+
+#[test]
+fn the_grid_sorts_natively_in_the_same_order_as_its_script_comparator() {
+    let (mut p, path) = page(
+        r#"<body><nile-grid id="g" key="id"></nile-grid><script type="module">import "@nile/ui/grid";</script></body>"#,
+        "grid-sort",
+    );
+    p.run_timers();
+    let order = js(
+        &mut p,
+        r#"(function () {
+          const words = ["Item 10", "item 2", "Item 1", "apple", "Apple", "item 2a", "x01", "x1", "x", "", null, undefined, "\u00e9clair", "zebra", "a\uFFFFb", "a\u{1F600}b", "007", "7", "Item 007", "b10c2", "b10c10", "\u0130stanbul"];
+          const values = [3, -1, 2.5, 0, true, false, new Date(2020, 1, 2), new Date(1999, 5, 5), Infinity, -Infinity, ...words];
+          const rows = values.map((v, i) => ({ id: i, v }));
+          // The script comparator this replaced (sortKey / keyCompare of ui/grid.js).
+          const isBlank = (v) => v === null || v === undefined || v === "";
+          const sortKey = (v) => { if (typeof v === "number") return v; if (v instanceof Date) return v.getTime(); if (typeof v === "boolean") return v ? 1 : 0; const parts = String(v).toLowerCase().split(/(\d+)/); for (let i = 1; i < parts.length; i += 2) parts[i] = Number(parts[i]); return parts; };
+          const keyCompare = (x, y) => { if (typeof x === "number" && typeof y === "number") return x - y; if (typeof x === "number") return -1; if (typeof y === "number") return 1; const n = Math.min(x.length, y.length); for (let i = 0; i < n; i++) { if (x[i] === y[i]) continue; if (i % 2 === 1) return x[i] - y[i]; return x[i] < y[i] ? -1 : 1; } return x.length - y.length; };
+          const reference = (dir) => { const keys = rows.map((r) => (isBlank(r.v) ? null : sortKey(r.v))); const sign = dir === "desc" ? -1 : 1; return rows.map((_, i) => i).sort((a, b) => { const x = keys[a], y = keys[b]; if (x === null || y === null) return x === null && y === null ? 0 : x === null ? 1 : -1; return sign * keyCompare(x, y); }); };
+          const g = document.getElementById("g");
+          g.columns = [{ key: "id", title: "Id" }, { key: "v", title: "V" }];
+          g.rows = rows;
+          const out = [];
+          for (const dir of ["asc", "desc"]) {
+            g.sortBy("v", dir);
+            const mine = g._st.view.map((i) => rows[i].id);
+            const want = reference(dir).map((i) => rows[i].id);
+            out.push(dir + ":" + (JSON.stringify(mine) === JSON.stringify(want) ? "same" : "DIFFERENT " + JSON.stringify(mine) + " vs " + JSON.stringify(want)));
+          }
+          return out.join(" ");
+        })()"#,
+    );
+    assert_eq!(order, "asc:same desc:same", "{order}");
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn prepared_typefaces_are_the_ones_the_renderer_asks_for() {
+    let fonts = nile_text::warm_fonts();
+    assert!(!fonts.is_empty());
+    nile_render::prepare_typefaces(fonts.iter().map(|f| (f.id, f.index, f.data.data())));
+    let ready = nile_render::prepared_len();
+    assert!((1..=4).contains(&ready), "the first few fonts are made: {ready}");
+    nile_render::prepare_typefaces(fonts.iter().map(|f| (f.id, f.index, f.data.data())));
+    assert_eq!(nile_render::prepared_len(), ready, "preparing again adds nothing");
+    // A page drawn with the system font (and a bold heading) paints the same with or without them ready.
+    let (mut p, path) = page(r#"<body style="margin:0;font-family:system-ui"><h1>Prepared</h1><p>Hello, typefaces</p></body>"#, "prepared-typefaces");
+    let (w, h) = (300u32, 120u32);
+    let mut px = vec![0u8; (w * h * 4) as usize];
+    p.paint(&mut px, w, h, 1.0);
+    assert!(px.chunks(4).any(|c| c[0] < 128 && c[1] < 128 && c[2] < 128), "dark text was drawn");
+    let _ = std::fs::remove_file(path);
+}

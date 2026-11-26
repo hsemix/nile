@@ -1388,6 +1388,24 @@ impl Page {
         self.view.borrow_mut().dialogs = Some(dialogs);
     }
 
+    /// Start the slow one-time setup (finding the system fonts) on another thread. Call it first thing in a program
+    /// that will show a page, so the work overlaps whatever else it starts with; loading a page earlier than it
+    /// finishes just waits for it.
+    pub fn prewarm() {
+        // `NILE_PREWARM=off`: do it all when first needed instead (about 5 MB less memory, a slower first frame).
+        if std::env::var("NILE_PREWARM").is_ok_and(|v| v == "off") {
+            return;
+        }
+        std::thread::Builder::new()
+            .name("nile-prewarm".into())
+            .spawn(|| {
+                // The system fonts, then the Skia typefaces for the ones the common styles resolve to.
+                let fonts = nile_text::warm_fonts();
+                nile_render::prepare_typefaces(fonts.iter().map(|f| (f.id, f.index, f.data.data())));
+            })
+            .ok();
+    }
+
     pub fn load(path: PathBuf, viewport: (f32, f32), scroll_y: f32) -> Page {
         Page::load_in(path, viewport, scroll_y, None, WindowInfo::default())
     }
@@ -1501,7 +1519,6 @@ impl Page {
             portals: Vec::new(),
         }));
         view.borrow_mut().adopt(styles);
-
         let scripts_result = ScriptHost::new(doc.clone(), Rc::new(Env(view.clone())))
             .map_err(|e| e.to_string()).and_then(|host| {
                 host.discover_extensions(&path)?;

@@ -641,6 +641,8 @@
   MouseEvent.prototype.getModifierState = modifierState;
   KeyboardEvent.prototype.getModifierState = modifierState;
   let readyState = "loading";
+  // The native column sort `<nile-grid>` uses (`sortkeys.rs`): values are numbers, text or null (blank).
+  Object.defineProperty(g, "__nileSortOrder", { value: (values, descending) => N.sortOrder(values, !!descending) });
   const documentObj = new Document(N.root());
   cache.set(N.root(), documentObj);
 

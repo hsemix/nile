@@ -37,6 +37,10 @@ keyring = { workspace = true, optional = true }
 notify = { workspace = true, optional = true }
 serialport = { workspace = true, optional = true }
 
+[build-dependencies]
+# Compiles the prelude to bytecode (`build.rs`).
+rquickjs.workspace = true
+
 [dev-dependencies]
 tempfile = "3"
 cc = "1"

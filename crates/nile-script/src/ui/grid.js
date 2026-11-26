@@ -83,6 +83,15 @@ function sortKey(v) {
   return parts;
 }
 
+/** What the native sort takes for a value: null for blank, a number (dates and booleans too), else its text. */
+function plainKey(v) {
+  if (isBlank(v)) return null;
+  if (typeof v === "number") return v;
+  if (v instanceof Date) return v.getTime();
+  if (typeof v === "boolean") return v ? 1 : 0;
+  return String(v);
+}
+
 function keyCompare(x, y) {
   if (typeof x === "number" && typeof y === "number") return x - y;
   if (typeof x === "number") return -1;
@@ -342,6 +351,12 @@ export function defineGrid(tag) {
       const sign = sort.dir === "desc" ? -1 : 1;
       // A column's own `compare(a, b)` sees the raw values; otherwise keys are computed once up front.
       const values = st.rows.map((r) => this._value(r, col));
+      // Without one the engine sorts natively (the same order as below, in a fraction of the time: a JavaScript
+      // comparator is ~0.6 us a call and 100,000 rows make 1.7 million of them).
+      if (!col.compare && typeof globalThis.__nileSortOrder === "function") {
+        st.view = globalThis.__nileSortOrder(values.map(plainKey), sort.dir === "desc");
+        return;
+      }
       const keys = col.compare ? values : values.map((v) => (isBlank(v) ? null : sortKey(v)));
       const cmp = col.compare || keyCompare;
       const order = st.rows.map((_, i) => i);

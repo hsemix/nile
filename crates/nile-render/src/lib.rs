@@ -820,14 +820,73 @@ fn paint_selected_image(canvas: &Canvas, r: LRect) {
         self.typefaces
             .entry((blob_id, index))
             .or_insert_with(|| {
-                self.font_mgr.new_from_data(bytes, index as usize).or_else(|| {
-                    // Some backends (CoreText) refuse a non-zero face index in
-                    // a collection; hand them the face as a standalone font.
-                    let single = extract_collection_face(bytes, index as usize)?;
-                    self.font_mgr.new_from_data(&single, 0)
-                })
+                // One made ahead of time on another thread (`prepare_typefaces`) saves parsing the font here, which for
+                // the system UI font takes ~20 ms of the first paint.
+                let prepared = PREPARED.lock().ok().and_then(|p| p.get(&(blob_id, index)).cloned());
+                prepared.or_else(|| make_typeface(&self.font_mgr, bytes, index))
             })
             .clone()
+    }
+}
+
+/// A Skia typeface for face `index` of the font file `bytes`.
+fn make_typeface(font_mgr: &FontMgr, bytes: &[u8], index: u32) -> Option<Typeface> {
+    font_mgr.new_from_data(bytes, index as usize).or_else(|| {
+        // Some backends (CoreText) refuse a non-zero face index in
+        // a collection; hand them the face as a standalone font.
+        let single = extract_collection_face(bytes, index as usize)?;
+        font_mgr.new_from_data(&single, 0)
+    })
+}
+
+/// Typefaces made ahead of time, by (Parley blob id, face index) like `Renderer::typefaces`.
+static PREPARED: std::sync::Mutex<std::collections::BTreeMap<(u64, u32), Typeface>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// How many typefaces are ready (for tests).
+#[doc(hidden)]
+pub fn prepared_len() -> usize {
+    PREPARED.lock().map_or(0, |p| p.len())
+}
+
+/// Make the typefaces for these fonts (`(blob id, face index, file bytes)`) now, so a renderer that meets them later
+/// finds them ready. Meant for a spare thread at startup: Skia typefaces can be made on one thread and used on another.
+pub fn prepare_typefaces<'a>(fonts: impl IntoIterator<Item = (u64, u32, &'a [u8])>) {
+    // A font manager can't leave its thread, so this thread has its own.
+    let font_mgr = FontMgr::new();
+    // Only the first few fonts (the system UI font, regular and bold, and the default sans): each one made keeps
+    // its data and its warmed glyphs in memory whether the page uses it or not.
+    for (id, index, bytes) in fonts.into_iter().take(4) {
+        if PREPARED.lock().is_ok_and(|p| p.contains_key(&(id, index))) {
+            continue;
+        }
+        if let Some(typeface) = make_typeface(&font_mgr, bytes, index) {
+            warm_glyphs(&typeface);
+            if let Ok(mut p) = PREPARED.lock() {
+                p.insert((id, index), typeface);
+            }
+        }
+    }
+}
+
+/// Draw the printable ASCII glyphs at the four sizes pages use most, on a scratch surface, so Skia has rasterized them (and
+/// the platform has set up its font objects) when the first real paint asks. The glyph cache is shared by all threads and
+/// keyed by typeface, size, scale and drawing flags, so this only helps draws that match: `Renderer::paint_text`'s
+/// subpixel antialiased glyphs at the device scales 1 and 2.
+fn warm_glyphs(typeface: &Typeface) {
+    let Some(mut surface) = skia_safe::surfaces::raster_n32_premul((640, 48)) else { return };
+    let canvas = surface.canvas();
+    let text: String = (0x20u8..0x7f).map(char::from).collect();
+    let paint = Paint::default();
+    for scale in [1.0f32, 2.0] {
+        for size in [12.0f32, 13.0, 14.0, 16.0] {
+            canvas.save();
+            canvas.scale((scale, scale));
+            let mut font = Font::from_typeface(typeface.clone(), size);
+            font.set_edging(Edging::SubpixelAntiAlias);
+            font.set_subpixel(true);
+            canvas.draw_str(&text, (0.0, 20.0), &font, &paint);
+            canvas.restore();
+        }
     }
 }
 

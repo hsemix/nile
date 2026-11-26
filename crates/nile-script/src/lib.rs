@@ -26,6 +26,7 @@ use rquickjs::{
     CatchResultExt, Context, Ctx, Exception, Function, Module, Object, Runtime,
 };
 
+mod sortkeys;
 mod extensions;
 mod crypto;
 mod desktop;
@@ -40,12 +41,36 @@ mod sys;
 
 pub use net::{file_url, path_of_url, FetchRequest, FetchResponse, Fetcher, LocalFetcher};
 
-const EDIT: &str = include_str!("edit.js");
-const WEB: &str = include_str!("web.js");
-const CANVAS: &str = include_str!("canvas.js");
-const AUDIO: &str = include_str!("audio.js");
-const CRYPTO: &str = include_str!("crypto.js");
-const INTL: &str = include_str!("intl.js");
+// The prelude's pieces and how they are put together (shared with `build.rs`, which compiles it to bytecode).
+include!("prelude_source.rs");
+/// The prelude compiled by `build.rs` (empty if that failed): loading it takes ~2 ms where parsing its source took ~28 ms.
+static PRELUDE_BYTECODE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/prelude.qbc"));
+
+/// Run the prelude in `ctx`: from the bytecode when there is some this QuickJS accepts (`NILE_PRELUDE=source` skips
+/// it), else from the source. True if it ran from bytecode.
+fn run_prelude(ctx: &Ctx<'_>) -> Result<bool, String> {
+    use rquickjs::qjs;
+    if !PRELUDE_BYTECODE.is_empty() && std::env::var("NILE_PRELUDE").map_or(true, |v| v != "source") {
+        // SAFETY: `raw` is this context; `JS_EvalFunction` takes the function it is given, and every value that comes
+        // back is released here.
+        unsafe {
+            let raw = ctx.as_raw().as_ptr();
+            let function = qjs::JS_ReadObject(raw, PRELUDE_BYTECODE.as_ptr(), PRELUDE_BYTECODE.len() as _, qjs::JS_READ_OBJ_BYTECODE as i32);
+            if qjs::JS_VALUE_GET_TAG(function) != qjs::JS_TAG_EXCEPTION {
+                let result = qjs::JS_EvalFunction(raw, function);
+                if qjs::JS_VALUE_GET_TAG(result) == qjs::JS_TAG_EXCEPTION {
+                    return Err(rquickjs::CaughtError::from_error(ctx, rquickjs::Error::Exception).to_string());
+                }
+                qjs::JS_FreeValue(raw, result);
+                return Ok(true);
+            }
+            // Not accepted (another QuickJS than the one that wrote it): forget the error and parse the source.
+            qjs::JS_FreeValue(raw, qjs::JS_GetException(raw));
+        }
+    }
+    ctx.eval::<(), _>(prelude()).catch(ctx).map(|()| false).map_err(|e| e.to_string())
+}
+
 // `@nile/ui`: the component library, whole modules loaded by `import`.
 const UI_MODULES: &[(&str, &str)] = &[
     ("@nile/ui", include_str!("ui/index.js")),
@@ -83,9 +108,6 @@ fn is_library_module(name: &str) -> bool {
     name.starts_with("@nile/ui/") || UI_MODULES.iter().any(|(m, _)| *m == name)
 }
 
-fn prelude() -> String {
-    include_str!("prelude.js").replace("/*@EDIT@*/", EDIT).replace("/*@WEB@*/", &WEB.replace("/*@CANVAS@*/", CANVAS).replace("/*@AUDIO@*/", AUDIO).replace("/*@CRYPTO@*/", CRYPTO).replace("/*@INTL@*/", INTL))
-}
 
 /// Window ids are unique within the process (the main window, then each `new Window()`).
 static NEXT_WINDOW: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
@@ -513,6 +535,8 @@ pub struct ScriptHost {
     sys: sys::SysState,
     observing: Rc<std::cell::Cell<bool>>,
     storage: Rc<RefCell<Option<std::path::PathBuf>>>,
+    /// The prelude ran from its precompiled bytecode (see `run_prelude`).
+    prelude_from_bytecode: bool,
 }
 
 /// Functions the embedder exposes to scripts as `host.name(...)`: each takes the call's
@@ -662,6 +686,23 @@ fn install_natives(
             }
         }
     }));
+    // Sorting a column of values (numbers, text, or null for blank) for `<nile-grid>`: see `sortkeys`.
+    native!("sortOrder", move |values: rquickjs::Array<'_>, descending: bool| -> Vec<u32> {
+        let items = values
+            .iter::<rquickjs::Value>()
+            .map(|v| {
+                let v = v.ok()?;
+                if v.is_null() || v.is_undefined() {
+                    return None;
+                }
+                if let Some(n) = v.as_number() {
+                    return Some(Ok(n));
+                }
+                v.as_string().and_then(|s| s.to_string().ok()).map(Err)
+            })
+            .collect();
+        sortkeys::sort_order(items, descending)
+    });
     native!("docElement", with_doc!(d => move || -> i32 {
         let d = d.borrow();
         id_out(d.node(Document::ROOT).children.iter().copied().find(|c| d.node(*c).tag() == Some("html")))
@@ -1212,14 +1253,15 @@ impl ScriptHost {
         let observing: Rc<std::cell::Cell<bool>> = Rc::default();
         let storage: Rc<RefCell<Option<std::path::PathBuf>>> = Rc::default();
 
+        let from_bytecode = std::cell::Cell::new(false);
         context.with(|ctx| -> rquickjs::Result<()> {
             install_natives(&ctx, doc, log.clone(), start, env, Shared { host_fns: host_fns.clone(), net: net.clone(), sys: sys.clone(), observing: observing.clone(), storage: storage.clone() })?;
-            ctx.eval::<(), _>(prelude()).catch(&ctx).map_err(|e| {
+            run_prelude(&ctx).map(|bytecode| from_bytecode.set(bytecode)).map_err(|e| {
                 eprintln!("[js] prelude failed: {e}");
                 rquickjs::Error::Unknown
             })
         })?;
-        let host = ScriptHost { extensions: Rc::default(), runtime, context, log, start, host_fns, net, sys, observing, storage };
+        let host = ScriptHost { extensions: Rc::default(), runtime, context, log, start, host_fns, net, sys, observing, storage, prelude_from_bytecode: from_bytecode.get() };
         host.install_extensions()?;
         Ok(host)
     }
@@ -1249,6 +1291,11 @@ impl ScriptHost {
     }
 
     /// Some script watches sizes or visibility (`ResizeObserver`, `IntersectionObserver`).
+    /// Whether this context's prelude came from the bytecode compiled at build time (false: it was parsed from source).
+    pub fn prelude_from_bytecode(&self) -> bool {
+        self.prelude_from_bytecode
+    }
+
     pub fn observing(&self) -> bool {
         self.observing.get()
     }

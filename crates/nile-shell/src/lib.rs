@@ -483,6 +483,7 @@ fn linux_entry(out: &std::path::Path, icon: Option<&std::path::Path>, info: &bun
 /// code: opens windows and runs the event loop, or renders headless (`--png`, `--pdf`), packs
 /// (`--pack`) or brands (`--brand`). This is what the `nile` binary and the `nile-app` C library call.
 pub fn run(argv: Vec<String>) -> i32 {
+    Page::prewarm();
     // A packed app finds its files behind its own executable, or in a signed update staged for it.
     nile_dom::vfs::mount_self_with(updates::replacement);
     updates::register_host_functions();

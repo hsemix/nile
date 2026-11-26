@@ -598,3 +598,20 @@ fn lifecycle_events_fire() {
     host.fire_load();
     assert_eq!(host.console_output(), vec!["dcl interactive", "load complete"]);
 }
+
+#[test]
+fn the_prelude_runs_from_the_bytecode_made_at_build_time() {
+    assert!(!PRELUDE_BYTECODE.is_empty(), "build.rs compiled the prelude");
+    let (h, _) = host("<body><p id='p'>x</p></body>");
+    assert!(h.prelude_from_bytecode(), "a context starts from the bytecode, not by parsing the source");
+    assert_eq!(h.eval("document.getElementById('p').textContent + ',' + typeof Intl + ',' + typeof document.execCommand + ',' + typeof CanvasRenderingContext2D").unwrap(), "x,object,function,function");
+}
+
+#[test]
+fn the_usual_api_exists_however_the_prelude_ran() {
+    // Passes with the bytecode and with `NILE_PRELUDE=source`: run the suite both ways after changing the prelude.
+    let (h, _) = host("<body></body>");
+    for want in ["document", "MutationObserver", "customElements", "Intl", "fetch", "localStorage", "crypto", "Window", "ResizeObserver"] {
+        assert_ne!(h.eval(&format!("typeof {want}")).unwrap(), "undefined", "{want} is defined");
+    }
+}

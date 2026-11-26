@@ -352,6 +352,13 @@ uint32_t nile_abi_version(void);
 const char *nile_version(void);
 
 /**
+ * Start the slow one-time setup (finding the system fonts, about 50 ms) on another thread. Call it as early as
+ * you can, before creating your window or event loop, so the work overlaps theirs; creating a view earlier than it
+ * finishes just waits for it. Optional: views work without it, only their first creation is slower.
+ */
+void nile_prewarm(void);
+
+/**
  * Create a view from HTML text. Relative paths (`<img src>`, `<script src>`, `url()`) resolve
  * against `base_dir` (NULL for the current directory). `width` x `height` is the viewport in
  * logical pixels. Returns NULL on bad arguments. Free it with [`nile_view_destroy`].

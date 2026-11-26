@@ -173,9 +173,69 @@ fn shape_key(text: &str, base: &TextStyle, spans: &[(Range<usize>, TextStyle)], 
     h.finish()
 }
 
+/// The system fonts, discovered once per process: finding them takes tens of milliseconds (50 ms for the first
+/// engine, 24 ms for each further one that did it again), so every engine starts from a clone of this.
+static BASE_FONTS: std::sync::OnceLock<std::sync::Mutex<FontContext>> = std::sync::OnceLock::new();
+
+/// A font the warm-up shaped text with: what a renderer needs to make its own copy of the font early (`id` and `index`
+/// are what `Layout`'s glyph runs report for the same font later).
+pub struct WarmFont {
+    pub id: u64,
+    pub index: u32,
+    pub data: parley::fontique::Blob<u8>,
+}
+
+static WARM_FONTS: std::sync::OnceLock<Vec<WarmFont>> = std::sync::OnceLock::new();
+
+/// The fonts the system UI font and the generic families resolve to, found by the warm-up (waits for it).
+pub fn warm_fonts() -> &'static [WarmFont] {
+    base_fonts();
+    WARM_FONTS.get().map_or(&[], Vec::as_slice)
+}
+
+fn base_fonts() -> &'static std::sync::Mutex<FontContext> {
+    BASE_FONTS.get_or_init(|| {
+        let mut fonts = FontContext::default();
+        let mut found: Vec<WarmFont> = Vec::new();
+        // Look up what nearly every page asks for (the system UI font, the generic families), so the clones start
+        // with those lookups done.
+        let mut layouts = LayoutContext::<TextBrush>::new();
+        for (family, weight) in [("system-ui", 400.0), ("system-ui", 700.0), ("sans-serif", 400.0), ("sans-serif", 700.0), ("monospace", 400.0), ("serif", 400.0)] {
+            let mut b = layouts.ranged_builder(&mut fonts, "Hg", 1.0, true);
+            b.push_default(StyleProperty::FontFamily(FontFamily::Source(Cow::Owned(system_families(family)))));
+            b.push_default(StyleProperty::FontWeight(FontWeight::new(weight)));
+            b.push_default(StyleProperty::FontSize(16.0));
+            let mut layout = b.build("Hg");
+            layout.break_all_lines(None);
+            for line in layout.lines() {
+                for item in line.items() {
+                    let PositionedLayoutItem::GlyphRun(run) = item else { continue };
+                    let font = run.run().font();
+                    if !found.iter().any(|f| f.id == font.data.id() && f.index == font.index) {
+                        found.push(WarmFont { id: font.data.id(), index: font.index, data: font.data.clone() });
+                    }
+                }
+            }
+        }
+        let _ = WARM_FONTS.set(found);
+        std::sync::Mutex::new(fonts)
+    })
+}
+
+/// Start finding the system fonts on another thread, so the work overlaps whatever the program does first (building
+/// its event loop, parsing a page). Engines made meanwhile wait for it, so calling this never costs anything.
+pub fn prewarm() {
+    std::thread::Builder::new().name("nile-fonts".into()).spawn(|| {
+        base_fonts();
+    })
+    .ok();
+}
+
 impl TextEngine {
     pub fn new() -> Self {
-        Self::default()
+        let fonts = base_fonts().lock().map(|f| f.clone()).unwrap_or_default();
+        // Not `..Self::default()`: that would discover the system fonts again just to throw them away.
+        TextEngine { fonts, layouts: LayoutContext::new(), nbsp_ratio: Default::default(), registered: Default::default(), shapes: ShapeCache::default() }
     }
 
     /// Whether [`register_font`](Self::register_font) already took this font (so the caller can skip loading it).
@@ -668,7 +728,7 @@ mod tests {
         assert_eq!(width_in(&mut engine, "NoSuchFont, serif"), serif);
     }
 
-    fn plain_style() -> TextStyle {
+    pub(crate) fn plain_style() -> TextStyle {
         TextStyle {
             font_family: "sans-serif".into(),
             font_size: 16.0,
@@ -719,5 +779,54 @@ mod tests {
         break_lines(&mut scaled, None, Alignment::Start);
         assert!(scaled.full_width() > first.full_width() * 1.5, "the scale is part of the key");
         assert_eq!(engine.shapes.entries, 4);
+    }
+}
+
+#[cfg(test)]
+mod startup_probe {
+    use super::*;
+
+    #[test]
+    #[ignore]
+    fn probe_engine_startup() {
+        fn assert_send<T: Send>() {}
+        assert_send::<TextEngine>();
+        let t = std::time::Instant::now();
+        let mut e = TextEngine::new();
+        eprintln!("TextEngine::new: {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
+        let style = TextStyle {
+            font_family: "system-ui".into(), font_size: 16.0, font_weight: 400.0, line_height: 1.2, color: [0, 0, 0, 255], deco: 0, spacer: false, shift: 0.0,
+            italic: false, underline: false, line_through: false, letter_spacing: 0.0, word_spacing: 0.0, word_break: WordBreak::Normal, overflow_wrap: OverflowWrap::Normal,
+            decoration: Decoration::default(), align: Alignment::Start, font_variations: String::new(), font_features: String::new(),
+        };
+        let t = std::time::Instant::now();
+        let _ = e.shape("Hello, world", &style, 1.0);
+        eprintln!("first shape: {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
+        let t = std::time::Instant::now();
+        let _ = e.shape("Another line", &style, 1.0);
+        eprintln!("second shape: {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
+        let t = std::time::Instant::now();
+        let e2 = TextEngine::new();
+        eprintln!("second TextEngine::new: {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
+        drop(e2);
+    }
+
+    #[test]
+    fn clones_keep_the_warm_fonts_identity() {
+        let warm = warm_fonts();
+        assert!(!warm.is_empty(), "the warm-up shaped text with some font");
+        let mut engine = TextEngine::new();
+        let mut layout = engine.shape("Hg", &TextStyle { font_family: "system-ui".into(), ..crate::tests::plain_style() }, 1.0);
+        break_lines(&mut layout, None, Alignment::Start);
+        let mut seen = false;
+        for line in layout.lines() {
+            for item in line.items() {
+                if let PositionedLayoutItem::GlyphRun(run) = item {
+                    let font = run.run().font();
+                    seen |= warm.iter().any(|f| f.id == font.data.id() && f.index == font.index);
+                }
+            }
+        }
+        assert!(seen, "a clone's glyph runs name a font the warm-up already found (same id and index)");
     }
 }
