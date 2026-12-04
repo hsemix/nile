@@ -8,12 +8,15 @@ the section becomes that version's.
 
 ## Unreleased
 
-### 2026-11-11
+### 2026-11-26
 
-#### Added
+#### Changed
 
-- A page that says `color-scheme: dark` (alone) now gets a dark native title bar and frame on any system theme (`Window::set_theme`: the dark-mode setting of the window on Windows, the appearance on macOS); `light dark` and light pages still follow the system (`examples/dark-titlebar.html`).
-- `Window.this.state` reads the window's state (shown, minimized, maximized, full screen; assigning changes it) and a `statechange` event fires when it changes, so a custom title bar can swap its maximize button for a restore button (`examples/settings-chrome.html`).
+- Startup is faster: the system fonts are found once per process and in the background while the window system starts, the Skia typefaces for the system UI font (regular and bold) and the default sans are made there too and the glyphs most pages draw (printable ASCII at 12-16 px, scales 1 and 2) are rasterized ahead (`Page::prewarm()`, `nile_prewarm()` for embedders; `nile` itself calls it first thing; `NILE_PREWARM=off` turns it off and saves about 5 MB), and every further window, popup or frame reuses the fonts instead of finding them again (24 ms each before). Launch to first frame in a window drops from about 310-340 ms to about 215 ms on macOS, the first layout from 7 ms to 1 ms and the first paint from about 32 ms to 14 ms.
+- The script prelude (400 KB of JavaScript that every window, popup and frame starts with) is compiled to bytecode when the engine is built, so a context starts in about 3 ms instead of 30 ms. Launch to first frame in a window drops to about 190 ms (from 310-340 ms before the startup work). `NILE_PRELUDE=source` parses the source instead, which is also what happens if the bytecode can't be loaded; stack traces keep their line numbers, `toString()` of a built-in function no longer shows source.
+- `<nile-grid>` sorts a column natively, in the same order as before: sorting 100,000 rows by a text column takes about 0.12 s instead of 1.1 s, so the data-grid example opens in 0.17 s instead of 1.3 s. A column with its own `compare` function still sorts in script.
+
+### 2026-11-23
 
 #### Changed
 
@@ -21,15 +24,32 @@ the section becomes that version's.
 - `textContent` on an element whose only child is a text node updates that node in place instead of creating a new one each time, so a label or table cell updated again and again no longer grows the document (and slows every restyle) for the whole session.
 - Text shaping is cached: a relayout (a script changing the page, a resize) no longer shapes every unchanged paragraph again, which was most of the time a layout took. On the 100,000-row `<nile-grid>` page a layout drops from about 3.8 ms to 1.5 ms and the worst wheel frame to a median of 7-12 ms (from 15-22 ms before this round of work); `NILE_SHAPE_CACHE=off` turns it off.
 - Scripts talk to the document faster: `children`, `firstChild`, `lastChild` and the sibling getters no longer build the whole child list, and `MutationObserver` bookkeeping (which every page with form controls pays for) skips work nobody asked for and finds ancestors natively. Setting `textContent` costs 7.8 µs instead of 28 µs and `setAttribute` 1.4 µs instead of 4.7 µs; a `<nile-grid>` row is drawn in 0.05 ms instead of 0.26 ms, and its worst wheel frame is a median of 6-8 ms (15-22 ms at the start of this round of performance work).
-- Startup is faster: the system fonts are found once per process and in the background while the window system starts, the Skia typefaces for the system UI font (regular and bold) and the default sans are made there too and the glyphs most pages draw (printable ASCII at 12-16 px, scales 1 and 2) are rasterized ahead (`Page::prewarm()`, `nile_prewarm()` for embedders; `nile` itself calls it first thing; `NILE_PREWARM=off` turns it off and saves about 5 MB), and every further window, popup or frame reuses the fonts instead of finding them again (24 ms each before). Launch to first frame in a window drops from about 310-340 ms to about 215 ms on macOS, the first layout from 7 ms to 1 ms and the first paint from about 32 ms to 14 ms.
-- The script prelude (400 KB of JavaScript that every window, popup and frame starts with) is compiled to bytecode when the engine is built, so a context starts in about 3 ms instead of 30 ms. Launch to first frame in a window drops to about 190 ms (from 310-340 ms before the startup work). `NILE_PRELUDE=source` parses the source instead, which is also what happens if the bytecode can't be loaded; stack traces keep their line numbers, `toString()` of a built-in function no longer shows source.
-- `<nile-grid>` sorts a column natively, in the same order as before: sorting 100,000 rows by a text column takes about 0.12 s instead of 1.1 s, so the data-grid example opens in 0.17 s instead of 1.3 s. A column with its own `compare` function still sorts in script.
+
+### 2026-11-13
+
+#### Added
+
+- A page that says `color-scheme: dark` (alone) now gets a dark native title bar and frame on any system theme (`Window::set_theme`: the dark-mode setting of the window on Windows, the appearance on macOS); `light dark` and light pages still follow the system (`examples/dark-titlebar.html`).
+
+#### Changed
+
 - Windows: in dark mode the system accent (`AccentColor`, `bg-accent`, focus rings, selections) is the lighter shade Windows 11's own controls use there (`SystemAccentColorLight2`, from the registry's accent palette), with dark text on it; light mode is unchanged.
 
 #### Fixed
 
 - Windows: a frameless window (`window-frame=solid`, `solid-with-shadow`) now maximizes to the monitor's work area; it used to cover the whole monitor and hide the taskbar.
 - In a dark page, a background set on `body` (not `html`) now fills the whole window: the built-in dark canvas colour used to be a rule on `html` that hid it below the content.
+
+### 2026-11-12
+
+#### Added
+
+- `Window.this.state` reads the window's state (shown, minimized, maximized, full screen; assigning changes it) and a `statechange` event fires when it changes, so a custom title bar can swap its maximize button for a restore button (`examples/settings-chrome.html`).
+
+### 2026-11-11
+
+#### Fixed
+
 - A page with a fixed-height root (`html, body { height: 100% }`) no longer scrolls as a whole when an `overflow: auto` box inside it has more content than fits: the toolbar and footer used to move once the wheel scrolled past the end of the box.
 
 ### 2026-11-07
